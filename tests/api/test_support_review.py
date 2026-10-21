@@ -1275,6 +1275,89 @@ def test_an_expired_rating_stays_locked_after_a_re_resolution():
     assert refused.json()["code"] == "RATING_WINDOW_CLOSED"
 
 
+def test_rating_remains_editable_before_deadline_after_reopen_and_re_resolution():
+    client, _ = student()
+    agent_client, agent_user = agent()
+    ticket = create_ticket(client, request_human=True)
+    row = assign(agent_client, agent_user, ticket)
+    resolved = request(
+        agent_client,
+        "post",
+        f"admin/tickets/{ticket['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "ANSWERED"},
+        revision=row["row_version"],
+    ).json()
+    rated = request(
+        client,
+        "put",
+        f"tickets/{ticket['id']}/rating",
+        {"rating": 3},
+        revision=resolved["row_version"],
+    ).json()
+    assert rated["value"] == 3
+    deadline = rated["editable_until"]
+
+    # Student reopens the ticket
+    reopened = request(
+        client,
+        "post",
+        f"tickets/{ticket['id']}/transitions",
+        {"to_state": "AWAITING_ADMIN", "reason_code": "STUDENT_REOPENED"},
+        revision=client.get(f"/api/v1/tickets/{ticket['id']}").json()["row_version"],
+    ).json()
+
+    # Agent re-resolves the ticket
+    again = request(
+        agent_client,
+        "post",
+        f"admin/tickets/{ticket['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "ANSWERED"},
+        revision=reopened["row_version"],
+    ).json()
+
+    # After reopen and re-resolution, the rating's edit deadline is still in the future:
+    # It must remain editable (and cannot be created anew).
+    assert again["rating"] == 3
+    assert again["rating_available"] is False
+    assert again["rating_editable"] is True
+
+    # Editing before the deadline succeeds and the edit is recorded
+    edited = request(
+        client,
+        "put",
+        f"tickets/{ticket['id']}/rating",
+        {"rating": 5},
+        revision=again["row_version"],
+    )
+    assert edited.status_code == 200, edited.content
+    assert edited.json()["value"] == 5
+    assert edited.json()["editable_until"] == deadline
+
+    from support.models import TicketRating
+
+    assert TicketRating.objects.filter(ticket_id=ticket["id"]).count() == 1
+    assert TicketRating.objects.get(ticket_id=ticket["id"]).value == 5
+
+    # Editability follows the rating's own deadline, not the ticket's current resolution:
+    # Expire the rating's deadline while ticket's rating_window_until remains open.
+    TicketRating.objects.filter(ticket_id=ticket["id"]).update(
+        editable_until=timezone.now() - timedelta(days=1)
+    )
+    ticket_expired = client.get(f"/api/v1/tickets/{ticket['id']}").json()
+    assert ticket_expired["rating_editable"] is False
+
+    refused = request(
+        client,
+        "put",
+        f"tickets/{ticket['id']}/rating",
+        {"rating": 2},
+        revision=ticket_expired["row_version"],
+    )
+    assert refused.status_code == 409
+    assert refused.json()["code"] == "RATING_WINDOW_CLOSED"
+    assert TicketRating.objects.get(ticket_id=ticket["id"]).value == 5
+
+
 def test_a_student_can_object_to_an_administrator_resolution():
     client, _ = student()
     agent_client, agent_user = agent()
