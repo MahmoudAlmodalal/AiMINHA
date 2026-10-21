@@ -778,10 +778,11 @@ def _uncertain_streak(owner: Account, now: Any, *, increment: bool) -> int:
 
 def _objection_deadline(ticket: Ticket, policy: SupportCalendar) -> Any:
     """The last instant the student may object to the resolution."""
+    effective_policy = ticket.sla_policy or policy
     if ticket.state == "CLOSED" and ticket.reopen_until is not None:
         return ticket.reopen_until
     if ticket.resolved_at is not None:
-        return ticket.resolved_at + timedelta(days=policy.closure_days)
+        return ticket.resolved_at + timedelta(days=effective_policy.closure_days)
     return None
 
 
@@ -843,11 +844,13 @@ def student_transition(
             raise IdentityError("TICKET_CLOSED", 409, "This ticket is already closed")
         if ticket.state == "RESOLVED":
             # Confirming an administrator resolution does not shorten the quiet period.
+            if ticket.rating_window_until is None:
+                ticket.rating_window_until = now + timedelta(days=policy.rating_edit_days)
             ticket.ai_failure_streak = 0
-            _event(
+            _set_state(
                 ticket,
-                "MESSAGE_ADDED",
-                to_state=ticket.state,
+                "RESOLVED",
+                "STATE_CHANGED",
                 actor=owner,
                 reason="STUDENT_CONFIRMED",
                 now=now,

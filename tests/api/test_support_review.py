@@ -1200,7 +1200,92 @@ def test_a_student_can_object_to_an_administrator_resolution():
         revision=resolved["row_version"],
     )
     assert objected.status_code == 200, objected.content
-    assert objected.json()["state"] == "AWAITING_ADMIN"
+    body = objected.json()
+    assert body["state"] == "AWAITING_ADMIN"
+    assert body["sla"]["cycle_no"] == 2
+    assert body["sla"]["human_requested_at"] is not None
+    assert body["resolved_at"] is None
+    assert body["closed_at"] is None
+
+
+def test_a_student_can_confirm_an_administrator_resolution():
+    client, _ = student()
+    agent_client, agent_user = agent()
+    ticket = create_ticket(client, request_human=True)
+    row = assign(agent_client, agent_user, ticket)
+    resolved = request(
+        agent_client,
+        "post",
+        f"admin/tickets/{ticket['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "ANSWERED"},
+        revision=row["row_version"],
+    ).json()
+    assert resolved["state"] == "RESOLVED"
+    assert resolved["closed_at"] is None
+    assert resolved["resolved_at"] is not None
+    resolution_time = resolved["resolved_at"]
+
+    confirmed = request(
+        client,
+        "post",
+        f"tickets/{ticket['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "STUDENT_CONFIRMED"},
+        revision=resolved["row_version"],
+    )
+    assert confirmed.status_code == 200, confirmed.content
+    body = confirmed.json()
+    assert body["state"] == "RESOLVED"
+    assert body["closed_at"] is None
+    assert body["resolved_at"] == resolution_time
+    assert body["rating_available"] is True
+
+    rated = request(
+        client,
+        "put",
+        f"tickets/{ticket['id']}/rating",
+        {"rating": 5},
+        revision=body["row_version"],
+    )
+    assert rated.status_code == 200, rated.content
+    assert rated.json()["value"] == 5
+
+    assert services.sweep()["closed"] == 0
+    assert Ticket.objects.get(pk=ticket["id"]).state == "RESOLVED"
+
+    Ticket.objects.filter(pk=ticket["id"]).update(resolved_at=timezone.now() - timedelta(days=8))
+    assert services.sweep()["closed"] == 1
+    closed_ticket = Ticket.objects.get(pk=ticket["id"])
+    assert closed_ticket.state == "CLOSED"
+    assert closed_ticket.closed_at is not None
+
+
+def test_confirming_a_ticket_the_student_did_not_raise_is_refused():
+    client_a, _ = student()
+    client_b, _ = student()
+    agent_client, agent_user = agent()
+    ticket = create_ticket(client_a, request_human=True)
+    row = assign(agent_client, agent_user, ticket)
+    resolved = request(
+        agent_client,
+        "post",
+        f"admin/tickets/{ticket['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "ANSWERED"},
+        revision=row["row_version"],
+    ).json()
+
+    refused = request(
+        client_b,
+        "post",
+        f"tickets/{ticket['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "STUDENT_CONFIRMED"},
+        revision=resolved["row_version"],
+    )
+    assert refused.status_code == 404
+    assert refused.json()["code"] == "TICKET_NOT_FOUND"
+
+    current = client_a.get(f"/api/v1/tickets/{ticket['id']}").json()
+    assert current["state"] == "RESOLVED"
+    assert current["row_version"] == resolved["row_version"]
 
 
 def test_an_objection_after_the_quiet_period_is_refused():
