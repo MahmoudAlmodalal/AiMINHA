@@ -791,8 +791,12 @@ def _uncertain_streak(owner: Account, now: Any, *, increment: bool) -> int:
 def _objection_deadline(ticket: Ticket, policy: SupportCalendar) -> Any:
     """The last instant the student may object to the resolution."""
     effective_policy = ticket.sla_policy or policy
-    if ticket.state == "CLOSED" and ticket.reopen_until is not None:
-        return ticket.reopen_until
+    if ticket.state == "CLOSED":
+        if ticket.reopen_until is not None:
+            return ticket.reopen_until
+        if ticket.closed_at is not None:
+            return ticket.closed_at + timedelta(days=effective_policy.reopen_days)
+        return None
     if ticket.resolved_at is not None:
         return ticket.resolved_at + timedelta(days=effective_policy.closure_days)
     return None
@@ -816,6 +820,7 @@ def student_transition(
     policy = policy_at(now)
     if to_state == "AWAITING_ADMIN":
         if ticket.state in ("RESOLVED", "CLOSED"):
+            previous_state = ticket.state
             deadline = _objection_deadline(ticket, policy)
             if deadline is None or now > deadline:
                 raise IdentityError(
@@ -828,18 +833,32 @@ def student_transition(
             ticket.sla_breached_at = None
             ticket.closed_at = None
             ticket.resolved_at = None
+            ticket.reopen_until = None
             ticket.rating_window_until = None
             ticket.ai_failure_streak = 0
             _start_clock(ticket, policy, now)
+            transition_reason = (
+                reason[:64]
+                if reason
+                else ("STUDENT_OBJECTED" if previous_state == "RESOLVED" else "STUDENT_REOPENED")
+            )
             _set_state(
                 ticket,
                 "AWAITING_ADMIN",
                 "STATE_CHANGED",
                 actor=owner,
-                reason="STUDENT_REOPENED",
+                reason=transition_reason,
                 now=now,
             )
-            _event(ticket, "REOPENED", to_state="AWAITING_ADMIN", actor=owner, now=now)
+            _event(
+                ticket,
+                "REOPENED",
+                from_state=previous_state,
+                to_state="AWAITING_ADMIN",
+                actor=owner,
+                reason=transition_reason,
+                now=now,
+            )
         else:
             _start_clock(ticket, policy, now)
             _set_state(

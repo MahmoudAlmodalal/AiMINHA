@@ -1511,6 +1511,7 @@ def test_a_reopened_ticket_can_be_closed_again():
     ).json()
     assert reopened["closed_at"] is None
     assert reopened["resolved_at"] is None
+    assert reopened["reopen_until"] is None
     request(
         agent_client,
         "post",
@@ -1521,6 +1522,187 @@ def test_a_reopened_ticket_can_be_closed_again():
     Ticket.objects.filter(pk=ticket["id"]).update(resolved_at=timezone.now() - timedelta(days=8))
     assert services.sweep()["closed"] == 1
     assert Ticket.objects.get(pk=ticket["id"]).state == "CLOSED"
+
+
+def test_reopen_from_closed_state_runs_fresh_cycle_and_auto_closes():
+    client, _ = student()
+    agent_client, agent_user = agent()
+    ticket = create_ticket(client, request_human=True)
+    assign(agent_client, agent_user, ticket)
+    agent_reply(agent_client, ticket, "Initial substantive answer.")
+
+    # Administrator resolves ticket
+    resolved = request(
+        agent_client,
+        "post",
+        f"admin/tickets/{ticket['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "ANSWERED"},
+        revision=client.get(f"/api/v1/tickets/{ticket['id']}").json()["row_version"],
+    ).json()
+    assert resolved["state"] == "RESOLVED"
+
+    # Quiet period passes and ticket is automatically closed
+    Ticket.objects.filter(pk=ticket["id"]).update(resolved_at=timezone.now() - timedelta(days=8))
+    assert services.sweep()["closed"] == 1
+    closed_ticket = Ticket.objects.get(pk=ticket["id"])
+    assert closed_ticket.state == "CLOSED"
+    assert closed_ticket.closed_at is not None
+    assert closed_ticket.reopen_until is not None
+
+    # Student reopens closed ticket
+    reopened = request(
+        client,
+        "post",
+        f"tickets/{ticket['id']}/transitions",
+        {"to_state": "AWAITING_ADMIN", "reason_code": "STUDENT_REOPENED"},
+        revision=closed_ticket.row_version,
+    ).json()
+    assert reopened["state"] == "AWAITING_ADMIN"
+    # Reopened cycle starts with clean lifecycle timestamps (no stale closure/resolution)
+    assert reopened["closed_at"] is None
+    assert reopened["resolved_at"] is None
+    assert reopened["reopen_until"] is None
+    assert reopened["rating_window_until"] is None
+    # Reopened cycle measures its own first-human-response target
+    assert reopened["sla"]["cycle_no"] == 2
+    assert reopened["sla"]["human_requested_at"] is not None
+    assert reopened["sla"]["first_human_response_at"] is None
+    assert reopened["sla"]["met"] is False
+
+    # Second cycle is met by agent substantive reply
+    agent_reply(agent_client, ticket, "Answer to reopened case.")
+    cycle_2_sla = sla(client, ticket)
+    assert cycle_2_sla["met"] is True
+    assert cycle_2_sla["first_human_response_at"] is not None
+
+    # Second administrator resolution
+    second_resolved = request(
+        agent_client,
+        "post",
+        f"admin/tickets/{ticket['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "ANSWERED"},
+        revision=client.get(f"/api/v1/tickets/{ticket['id']}").json()["row_version"],
+    ).json()
+    assert second_resolved["state"] == "RESOLVED"
+    assert second_resolved["resolved_at"] is not None
+    assert second_resolved["closed_at"] is None
+    assert second_resolved["reopen_until"] is None
+
+    # Automatic closure can close the ticket again after second resolution
+    Ticket.objects.filter(pk=ticket["id"]).update(resolved_at=timezone.now() - timedelta(days=8))
+    assert services.sweep()["closed"] == 1
+    reclosed_ticket = Ticket.objects.get(pk=ticket["id"])
+    assert reclosed_ticket.state == "CLOSED"
+    assert reclosed_ticket.closed_at is not None
+    assert reclosed_ticket.reopen_until is not None
+
+
+def test_ticket_lifecycle_full_sequence_history_is_append_only():
+    client, _ = student()
+    agent_client, agent_user = agent()
+    ticket = create_ticket(client, request_human=True)
+    assign(agent_client, agent_user, ticket)
+    agent_reply(agent_client, ticket, "First reply to help you.")
+
+    # 1. First resolution
+    resolved_1 = request(
+        agent_client,
+        "post",
+        f"admin/tickets/{ticket['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "ANSWERED"},
+        revision=client.get(f"/api/v1/tickets/{ticket['id']}").json()["row_version"],
+    ).json()
+    assert resolved_1["state"] == "RESOLVED"
+
+    # 2. Student objection during quiet period
+    objected = request(
+        client,
+        "post",
+        f"tickets/{ticket['id']}/transitions",
+        {"to_state": "AWAITING_ADMIN", "reason_code": "STUDENT_OBJECTED"},
+        revision=resolved_1["row_version"],
+    ).json()
+    assert objected["state"] == "AWAITING_ADMIN"
+    assert objected["closed_at"] is None
+    assert objected["resolved_at"] is None
+    assert objected["reopen_until"] is None
+
+    # Agent addresses objection and resolves again
+    agent_reply(agent_client, ticket, "Addressing your objection.")
+    resolved_2 = request(
+        agent_client,
+        "post",
+        f"admin/tickets/{ticket['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "ANSWERED"},
+        revision=client.get(f"/api/v1/tickets/{ticket['id']}").json()["row_version"],
+    ).json()
+    assert resolved_2["state"] == "RESOLVED"
+
+    # 3. Quiet period elapses -> automatic closure
+    Ticket.objects.filter(pk=ticket["id"]).update(resolved_at=timezone.now() - timedelta(days=8))
+    assert services.sweep()["closed"] == 1
+    closed_1 = Ticket.objects.get(pk=ticket["id"])
+    assert closed_1.state == "CLOSED"
+
+    # 4. Student reopens the closed ticket within reopen window
+    reopened = request(
+        client,
+        "post",
+        f"tickets/{ticket['id']}/transitions",
+        {"to_state": "AWAITING_ADMIN", "reason_code": "STUDENT_REOPENED"},
+        revision=closed_1.row_version,
+    ).json()
+    assert reopened["state"] == "AWAITING_ADMIN"
+    assert reopened["closed_at"] is None
+    assert reopened["resolved_at"] is None
+    assert reopened["reopen_until"] is None
+    assert reopened["sla"]["cycle_no"] == 3
+
+    # 5. Second resolution (after reopen)
+    agent_reply(agent_client, ticket, "Reopened cycle response.")
+    resolved_3 = request(
+        agent_client,
+        "post",
+        f"admin/tickets/{ticket['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "ANSWERED"},
+        revision=client.get(f"/api/v1/tickets/{ticket['id']}").json()["row_version"],
+    ).json()
+    assert resolved_3["state"] == "RESOLVED"
+    assert resolved_3["closed_at"] is None
+    assert resolved_3["reopen_until"] is None
+
+    # 6. Quiet period elapses -> automatic closure can close ticket again
+    Ticket.objects.filter(pk=ticket["id"]).update(resolved_at=timezone.now() - timedelta(days=8))
+    assert services.sweep()["closed"] == 1
+    closed_2 = Ticket.objects.get(pk=ticket["id"])
+    assert closed_2.state == "CLOSED"
+
+    # 7. Verify append-only history sequence
+    history = client.get(f"/api/v1/tickets/{ticket['id']}/history").json()["items"]
+    sequences = [ev["sequence"] for ev in history]
+    assert sequences == list(range(1, len(history) + 1))
+    assert len(set(sequences)) == len(sequences)
+
+    # Verify key lifecycle transitions are present in history:
+    # resolution -> objection -> resolution -> auto-close -> reopen
+    # -> second resolution -> auto-close
+    state_transitions = [
+        (ev["from_state"], ev["to_state"], ev["kind"], ev["reason"])
+        for ev in history
+        if ev["kind"] in ("STATE_CHANGED", "AUTO_CLOSED", "REOPENED")
+    ]
+    # Check that resolution, objection, closure, reopen, second resolution, closure all occurred
+    assert any(to_s == "RESOLVED" for _, to_s, _, _ in state_transitions)
+    assert any(
+        from_s == "RESOLVED" and to_s == "AWAITING_ADMIN" and reason == "STUDENT_OBJECTED"
+        for from_s, to_s, _, reason in state_transitions
+    )
+    assert any(kind == "AUTO_CLOSED" and to_s == "CLOSED" for _, to_s, kind, _ in state_transitions)
+    assert any(
+        from_s == "CLOSED" and to_s == "AWAITING_ADMIN" and reason == "STUDENT_REOPENED"
+        for from_s, to_s, _, reason in state_transitions
+    )
+    assert any(kind == "REOPENED" for _, _, kind, _ in state_transitions)
 
 
 # --- 12: the first human response clock -------------------------------------
