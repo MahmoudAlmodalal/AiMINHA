@@ -278,17 +278,29 @@ def test_waiting_for_the_student_afterwards_does_not_change_the_metric():
     agent_client, agent_user = agent()
     ticket = create_ticket(client, request_human=True)
     assign(agent_client, agent_user, ticket)
-    agent_reply(agent_client, ticket)
+    replied = agent_reply(agent_client, ticket)
     first = sla(client, ticket)["first_human_response_at"]
-    assert (
-        request(
-            client,
-            "post",
-            f"tickets/{ticket['id']}/messages",
-            {"body": "Thank you, I added the missing page.", "request_human": False},
-        ).status_code
-        == 200
+
+    transitioned = request(
+        agent_client,
+        "post",
+        f"admin/tickets/{ticket['id']}/transitions",
+        {"to_state": "AWAITING_STUDENT", "reason_code": "WAITING_ON_STUDENT"},
+        revision=replied["row_version"],
     )
+    assert transitioned.status_code == 200, transitioned.content
+    assert transitioned.json()["state"] == "AWAITING_STUDENT"
+    assert Ticket.objects.get(pk=ticket["id"]).state == "AWAITING_STUDENT"
+
+    reply_resp = request(
+        client,
+        "post",
+        f"tickets/{ticket['id']}/messages",
+        {"body": "Thank you, I added the missing page.", "request_human": False},
+    )
+    assert reply_resp.status_code == 200, reply_resp.content
+    assert reply_resp.json()["state"] == "AWAITING_ADMIN"
+    assert Ticket.objects.get(pk=ticket["id"]).state == "AWAITING_ADMIN"
     assert sla(client, ticket)["first_human_response_at"] == first
 
 

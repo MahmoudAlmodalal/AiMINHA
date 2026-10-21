@@ -1832,20 +1832,35 @@ def test_automated_answer_never_satisfies_clock_and_waiting_student_preserves_re
 
     # Human agent replies with substantive answer
     assign(agent_client, agent_user, ticket)
-    agent_reply(agent_client, ticket, "Please upload a PNG")
+    replied = agent_reply(agent_client, ticket, "Please upload a PNG")
     responded_sla = sla(client, ticket)
     first_resp_at = responded_sla["first_human_response_at"]
     assert first_resp_at is not None
     assert responded_sla["met"] is True
     elapsed_orig = responded_sla["elapsed_business_minutes"]
 
+    # Transition to waiting for student
+    transition_resp = request(
+        agent_client,
+        "post",
+        f"admin/tickets/{ticket['id']}/transitions",
+        {"to_state": "AWAITING_STUDENT", "reason_code": "WAITING_ON_STUDENT"},
+        revision=replied["row_version"],
+    )
+    assert transition_resp.status_code == 200, transition_resp.content
+    assert transition_resp.json()["state"] == "AWAITING_STUDENT"
+    assert Ticket.objects.get(pk=ticket["id"]).state == "AWAITING_STUDENT"
+
     # Student waits, then posts a message afterwards
-    request(
+    reply_resp = request(
         client,
         "post",
         f"tickets/{ticket['id']}/messages",
         {"body": "I have uploaded the file.", "request_human": False},
     )
+    assert reply_resp.status_code == 200, reply_resp.content
+    assert reply_resp.json()["state"] == "AWAITING_ADMIN"
+    assert Ticket.objects.get(pk=ticket["id"]).state == "AWAITING_ADMIN"
     after_wait_sla = sla(client, ticket)
     # Recorded result has NOT changed
     assert after_wait_sla["first_human_response_at"] == first_resp_at
