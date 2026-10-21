@@ -666,7 +666,10 @@ def ai_reply(
         }
     _consume_ai_allowance(owner, now)
     reasons = list(outcome.reasons)
-    if outcome.handoff and "LOW_CONFIDENCE" in reasons:
+    # A sensitive topic (financial or security) hands off to a human,
+    # not an AI failure streak.
+    sensitive_topics = [r for r in reasons if r in ("FINANCIAL_TOPIC", "SECURITY_TOPIC")]
+    if outcome.handoff and "LOW_CONFIDENCE" in reasons and not sensitive_topics:
         streak = _uncertain_streak(owner, now, increment=True)
         ticket.ai_failure_streak = streak
         if streak >= 2:

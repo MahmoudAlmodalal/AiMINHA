@@ -901,7 +901,25 @@ def test_a_mixed_financial_topic_hands_off_even_with_document_terms():
     assert result.status_code == 200, result.content
     assert "FINANCIAL_TOPIC" in result.json()["ai"]["reason"]
     assert result.json()["ticket"]["state"] == "AWAITING_ADMIN"
-    assert result.json()["ticket"]["suggested_category"] != ""
+    assert result.json()["ticket"]["suggested_category"] == "DOCUMENTS"
+    assert result.json()["ticket"]["suggested_priority"] == "HIGH"
+    assert result.json()["ticket"]["triage_reason"] == "FINANCIAL_TOPIC"
+
+
+def test_a_mixed_financial_topic_with_word_financial_hands_off():
+    client, _ = student()
+    ticket = create_ticket(
+        client,
+        message="My financial aid document upload failed and the file will not open.",
+        subject="Financial aid document problem",
+        category="DOCUMENTS",
+    )
+    result = request(client, "post", f"tickets/{ticket['id']}/ai-replies", {})
+    assert result.status_code == 200, result.content
+    assert "FINANCIAL_TOPIC" in result.json()["ai"]["reason"]
+    assert result.json()["ticket"]["state"] == "AWAITING_ADMIN"
+    assert result.json()["ticket"]["suggested_category"] == "DOCUMENTS"
+    assert result.json()["ticket"]["suggested_priority"] == "HIGH"
 
 
 def test_a_mixed_security_topic_hands_off_even_with_document_terms():
@@ -913,8 +931,28 @@ def test_a_mixed_security_topic_hands_off_even_with_document_terms():
         category="DOCUMENTS",
     )
     result = request(client, "post", f"tickets/{ticket['id']}/ai-replies", {})
+    assert result.status_code == 200, result.content
     assert "SECURITY_TOPIC" in result.json()["ai"]["reason"]
     assert result.json()["ticket"]["state"] == "AWAITING_ADMIN"
+    assert result.json()["ticket"]["suggested_category"] == "DOCUMENTS"
+    assert result.json()["ticket"]["suggested_priority"] == "HIGH"
+    assert result.json()["ticket"]["triage_reason"] == "SECURITY_TOPIC"
+
+
+def test_a_mixed_security_topic_with_word_security_hands_off():
+    client, _ = student()
+    ticket = create_ticket(
+        client,
+        message="The document upload failed and there is a security problem with my account.",
+        subject="Document upload security problem",
+        category="DOCUMENTS",
+    )
+    result = request(client, "post", f"tickets/{ticket['id']}/ai-replies", {})
+    assert result.status_code == 200, result.content
+    assert "SECURITY_TOPIC" in result.json()["ai"]["reason"]
+    assert result.json()["ticket"]["state"] == "AWAITING_ADMIN"
+    assert result.json()["ticket"]["suggested_category"] == "DOCUMENTS"
+    assert result.json()["ticket"]["suggested_priority"] == "HIGH"
 
 
 def test_a_clean_documents_question_is_still_answered_by_the_ai():
@@ -926,8 +964,22 @@ def test_a_clean_documents_question_is_still_answered_by_the_ai():
         category="TECHNICAL",
     )
     result = request(client, "post", f"tickets/{ticket['id']}/ai-replies", {})
+    assert result.status_code == 200, result.content
     assert result.json()["ai"]["available"] is True
     assert result.json()["ticket"]["state"] == "AI_HANDLING"
+    assert result.json()["ticket"]["suggested_category"] != ""
+    assert result.json()["ticket"]["suggested_priority"] == "NORMAL"
+    assert result.json()["ai"]["reason"] == ""
+
+
+def test_a_low_confidence_ticket_hands_off_with_uncertainty():
+    client, _ = student()
+    ticket = create_ticket(client, message="???", subject="?", category="OTHER")
+    result = request(client, "post", f"tickets/{ticket['id']}/ai-replies", {})
+    assert result.status_code == 200, result.content
+    assert "LOW_CONFIDENCE" in result.json()["ai"]["reason"]
+    assert result.json()["ticket"]["state"] == "AWAITING_ADMIN"
+    assert result.json()["ticket"]["suggested_priority"] == "LOW"
 
 
 # --- 06: two failed answers hand off ----------------------------------------
