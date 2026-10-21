@@ -1,6 +1,7 @@
 """Phase13 regression cases for the reviewed support, SLA and AI-triage defects."""
 
 import io
+import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta
@@ -17,6 +18,7 @@ from credits.services import (
     initialize_policy,
     reserve,
 )
+from django.core.management import CommandError, call_command
 from django.db import connections
 from django.utils import timezone
 from identity.models import Account, IdentitySession
@@ -2142,6 +2144,208 @@ def test_the_sweep_closes_every_due_ticket_whatever_its_closure_policy():
     assert Ticket.objects.get(pk=short_policy["id"]).state == "CLOSED"
     assert Ticket.objects.get(pk=long_policy["id"]).state == "RESOLVED"
     assert services.sweep()["closed"] == 0
+
+
+def test_sweep_closes_due_ticket_regardless_of_older_unelapsed_tickets():
+    client, _ = student()
+    agent_client, agent_user = agent()
+    default_calendar = SupportCalendarHead.objects.get(pk=1).policy
+
+    long_calendar = SupportCalendar.objects.create(
+        version=910,
+        timezone="Asia/Hebron",
+        working_weekdays=[0, 1, 2, 3, 6],
+        opens_local="09:00",
+        closes_local="17:00",
+        holidays=[],
+        targets=DEFAULT_TARGETS,
+        ai_daily_messages=5,
+        closure_days=30,
+        reopen_days=14,
+        rating_edit_days=7,
+        warning_percent=80,
+        reason="30-day quiet period fixture.",
+    )
+
+    # 10 older tickets with 30-day closure policy, resolved 10 days ago (not due).
+    older_ticket_ids = []
+    for _ in range(10):
+        t = create_ticket(client, request_human=True)
+        row = assign(agent_client, agent_user, t)
+        request(
+            agent_client,
+            "post",
+            f"admin/tickets/{t['id']}/transitions",
+            {"to_state": "RESOLVED", "reason_code": "ANSWERED"},
+            revision=row["row_version"],
+        )
+        older_ticket_ids.append(t["id"])
+
+    Ticket.objects.filter(pk__in=older_ticket_ids).update(
+        resolved_at=timezone.now() - timedelta(days=10), sla_policy=long_calendar
+    )
+
+    # 1 newer ticket with standard 7-day closure policy, resolved 8 days ago (due).
+    newer = create_ticket(client, request_human=True)
+    row = assign(agent_client, agent_user, newer)
+    request(
+        agent_client,
+        "post",
+        f"admin/tickets/{newer['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "ANSWERED"},
+        revision=row["row_version"],
+    )
+    Ticket.objects.filter(pk=newer["id"]).update(
+        resolved_at=timezone.now() - timedelta(days=8), sla_policy=default_calendar
+    )
+
+    # Even with limit=5 (smaller than the number of older tickets), the sweep must not
+    # starve the newer ticket by filling the batch with older non-due tickets.
+    result = services.sweep(limit=5)
+    assert result["closed"] == 1
+    assert Ticket.objects.get(pk=newer["id"]).state == "CLOSED"
+    for old_id in older_ticket_ids:
+        assert Ticket.objects.get(pk=old_id).state == "RESOLVED"
+
+    # Repeated sweep closes nothing twice.
+    repeated = services.sweep(limit=5)
+    assert repeated["closed"] == 0
+
+
+def test_sweep_mixed_set_differing_policies_and_null_policy():
+    client, _ = student()
+    agent_client, agent_user = agent()
+    default_calendar = SupportCalendarHead.objects.get(pk=1).policy
+
+    cal_long = SupportCalendar.objects.create(
+        version=920,
+        timezone="Asia/Hebron",
+        working_weekdays=[0, 1, 2, 3, 6],
+        opens_local="09:00",
+        closes_local="17:00",
+        holidays=[],
+        targets=DEFAULT_TARGETS,
+        ai_daily_messages=5,
+        closure_days=30,
+        reopen_days=14,
+        rating_edit_days=7,
+        warning_percent=80,
+        reason="30-day policy",
+    )
+    cal_short = SupportCalendar.objects.create(
+        version=921,
+        timezone="Asia/Hebron",
+        working_weekdays=[0, 1, 2, 3, 6],
+        opens_local="09:00",
+        closes_local="17:00",
+        holidays=[],
+        targets=DEFAULT_TARGETS,
+        ai_daily_messages=5,
+        closure_days=3,
+        reopen_days=7,
+        rating_edit_days=7,
+        warning_percent=80,
+        reason="3-day policy",
+    )
+
+    tickets = {}
+    for key in (
+        "long_due",
+        "long_not_due",
+        "short_due",
+        "short_not_due",
+        "default_due",
+        "default_not_due",
+        "null_due",
+        "null_not_due",
+    ):
+        t = create_ticket(client, request_human=True)
+        row = assign(agent_client, agent_user, t)
+        request(
+            agent_client,
+            "post",
+            f"admin/tickets/{t['id']}/transitions",
+            {"to_state": "RESOLVED", "reason_code": "ANSWERED"},
+            revision=row["row_version"],
+        )
+        tickets[key] = t["id"]
+
+    now = timezone.now()
+    # Long policy (30 days): resolved 35 days ago (due) vs 15 days ago (not due)
+    Ticket.objects.filter(pk=tickets["long_due"]).update(
+        resolved_at=now - timedelta(days=35), sla_policy=cal_long
+    )
+    Ticket.objects.filter(pk=tickets["long_not_due"]).update(
+        resolved_at=now - timedelta(days=15), sla_policy=cal_long
+    )
+    # Short policy (3 days): resolved 5 days ago (due) vs 1 day ago (not due)
+    Ticket.objects.filter(pk=tickets["short_due"]).update(
+        resolved_at=now - timedelta(days=5), sla_policy=cal_short
+    )
+    Ticket.objects.filter(pk=tickets["short_not_due"]).update(
+        resolved_at=now - timedelta(days=1), sla_policy=cal_short
+    )
+    # Default policy (7 days): resolved 9 days ago (due) vs 4 days ago (not due)
+    Ticket.objects.filter(pk=tickets["default_due"]).update(
+        resolved_at=now - timedelta(days=9), sla_policy=default_calendar
+    )
+    Ticket.objects.filter(pk=tickets["default_not_due"]).update(
+        resolved_at=now - timedelta(days=4), sla_policy=default_calendar
+    )
+    # Null policy (fallback to active head): resolved 8 days ago (due) vs 2 days ago (not due)
+    Ticket.objects.filter(pk=tickets["null_due"]).update(
+        resolved_at=now - timedelta(days=8), sla_policy=None
+    )
+    Ticket.objects.filter(pk=tickets["null_not_due"]).update(
+        resolved_at=now - timedelta(days=2), sla_policy=None
+    )
+
+    # First sweep closes exactly the 4 due tickets
+    result = services.sweep(limit=50)
+    assert result["closed"] == 4
+
+    # Check each due ticket is closed with reopen_until and event
+    due_keys = ["long_due", "short_due", "default_due", "null_due"]
+    not_due_keys = ["long_not_due", "short_not_due", "default_not_due", "null_not_due"]
+
+    for k in due_keys:
+        t = Ticket.objects.get(pk=tickets[k])
+        assert t.state == "CLOSED"
+        assert t.closed_at is not None
+        assert t.reopen_until is not None
+        events = list(TicketEvent.objects.filter(ticket=t, kind="AUTO_CLOSED"))
+        assert len(events) == 1
+        assert events[0].reason == "QUIET_PERIOD_ELAPSED"
+
+    for k in not_due_keys:
+        t = Ticket.objects.get(pk=tickets[k])
+        assert t.state == "RESOLVED"
+        assert t.closed_at is None
+
+    # Repeated sweep closes nothing
+    repeated = services.sweep(limit=50)
+    assert repeated["closed"] == 0
+
+
+def test_process_support_tickets_management_command_and_limit_validation():
+    # Test sweep limit validation
+    with pytest.raises(ValueError, match="Sweep limit must be positive"):
+        services.sweep(limit=0)
+    with pytest.raises(ValueError, match="Sweep limit must be positive"):
+        services.sweep(limit=-1)
+
+    # Test management command limit validation
+    with pytest.raises(CommandError, match="Sweep limit must be positive"):
+        call_command("process_support_tickets", limit=0)
+    with pytest.raises(CommandError, match="Sweep limit must be positive"):
+        call_command("process_support_tickets", limit=-5)
+
+    # Test successful command execution
+    out = io.StringIO()
+    call_command("process_support_tickets", limit=100, stdout=out)
+    payload = json.loads(out.getvalue())
+    assert set(payload.keys()) == {"breaches", "closed", "warnings"}
+    assert isinstance(payload["closed"], int)
 
 
 # --- 16: the initial priority binds the target ------------------------------

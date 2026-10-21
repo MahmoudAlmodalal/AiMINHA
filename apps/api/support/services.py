@@ -12,7 +12,8 @@ from credits import services as credits
 from credits.models import CreditPolicy, GlobalAiDay, GlobalDay, PolicyHead
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
-from django.db.models import F, IntegerField, OuterRef, Subquery
+from django.db.models import F, IntegerField, OuterRef, Subquery, Value
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 from identity.models import Account, IdentitySession
 from identity.security import IdentityError, audit, require_admin, require_student
@@ -1523,24 +1524,31 @@ def metrics(actor: Account, proof: IdentitySession, correlation: Any) -> dict[st
     }
 
 
-def _sweep_candidates() -> tuple[list[Any], list[Any], list[Any]]:
+def _sweep_candidates(limit: int = 200, now: Any = None) -> tuple[list[Any], list[Any], list[Any]]:
+    now = now or timezone.now()
     measuring = Ticket.objects.filter(
         sla_due_at__isnull=False,
         first_human_response_at__isnull=True,
         state__in=("NEW", "AI_HANDLING", "AWAITING_ADMIN", "AWAITING_STUDENT"),
     )
-    warnings = list(measuring.filter(sla_warning_at__isnull=True).order_by("sla_due_at")[:200])
-    breaches = list(measuring.filter(sla_breached_at__isnull=True).order_by("sla_due_at")[:200])
+    warnings = list(measuring.filter(sla_warning_at__isnull=True).order_by("sla_due_at")[:limit])
+    breaches = list(measuring.filter(sla_breached_at__isnull=True).order_by("sla_due_at")[:limit])
     # Only tickets whose own quiet period has elapsed are due, so a long closure
     # policy on an old ticket cannot starve a newer ticket that is due.
+    active_policy = policy_at(now)
     closure = SupportCalendar.objects.filter(pk=OuterRef("sla_policy_id")).values("closure_days")[
         :1
     ]
     closing = list(
         Ticket.objects.filter(state="RESOLVED", closed_at__isnull=True, resolved_at__isnull=False)
-        .annotate(closure_days=Subquery(closure, output_field=IntegerField()))
-        .filter(resolved_at__lte=timezone.now() - F("closure_days") * timedelta(days=1))
-        .order_by("resolved_at")[:200]
+        .annotate(
+            closure_days=Coalesce(
+                Subquery(closure, output_field=IntegerField()),
+                Value(active_policy.closure_days),
+            )
+        )
+        .filter(resolved_at__lte=now - F("closure_days") * timedelta(days=1))
+        .order_by("resolved_at")[:limit]
     )
     return warnings, breaches, closing
 
@@ -1623,8 +1631,10 @@ def _auto_close(ticket_id: Any, now: Any) -> bool:
 
 def sweep(limit: int = 200) -> dict[str, int]:
     """Bounded idempotent sweep. A crash never double-applies or skips a ticket."""
+    if limit < 1:
+        raise ValueError("Sweep limit must be positive")
     now = timezone.now()
-    warnings, breaches, closing = _sweep_candidates()
+    warnings, breaches, closing = _sweep_candidates(limit=limit, now=now)
     counted = {"warnings": 0, "breaches": 0, "closed": 0}
     for ticket in warnings[:limit]:
         counted["warnings"] += int(_mark_warning(ticket.pk, now))
