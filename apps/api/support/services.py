@@ -895,7 +895,7 @@ def rating_state(ticket: Ticket) -> dict[str, Any]:
     )
     editable = bool(existing and now <= existing.editable_until)
     return {
-        "available": window_open,
+        "available": bool(window_open and existing is None),
         "editable": editable,
         "rating": existing,
     }
@@ -931,12 +931,13 @@ def rate_ticket(
             raise IdentityError("RATING_UNAVAILABLE", 409, "This ticket cannot be rated")
         if ticket.rating_window_until is None or now > ticket.rating_window_until:
             raise IdentityError("RATING_WINDOW_CLOSED", 409, "The rating window has closed")
+        policy = policy_at(now)
         rating = TicketRating.objects.create(
             ticket=ticket,
             value=value,
             created_at=now,
             updated_at=now,
-            editable_until=ticket.rating_window_until,
+            editable_until=now + timedelta(days=policy.rating_edit_days),
         )
     ticket.row_version += 1
     ticket.updated_at = now

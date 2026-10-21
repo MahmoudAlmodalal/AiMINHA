@@ -1128,6 +1128,101 @@ def test_a_first_rating_can_be_given_inside_the_window():
     assert rated.json()["value"] == 4
 
 
+def test_rating_eligibility_and_edit_deadline_lifecycle():
+    client, _ = student()
+    ticket = create_ticket(client, request_human=True)
+    resolved = request(
+        client,
+        "post",
+        f"tickets/{ticket['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "STUDENT_CONFIRMED"},
+        revision=ticket["row_version"],
+    ).json()
+
+    # Inside rating window, unrated: eligible for first rating, not editable
+    assert resolved["rating_available"] is True
+    assert resolved["rating_editable"] is False
+    assert resolved["rating"] is None
+
+    # Submit first rating
+    rated = request(
+        client,
+        "put",
+        f"tickets/{ticket['id']}/rating",
+        {"rating": 4},
+        revision=resolved["row_version"],
+    )
+    assert rated.status_code == 200
+    assert rated.json()["value"] == 4
+
+    # Rated ticket: first rating no longer available, existing rating is editable
+    ticket_after_rate = client.get(f"/api/v1/tickets/{ticket['id']}").json()
+    assert ticket_after_rate["rating"] == 4
+    assert ticket_after_rate["rating_available"] is False
+    assert ticket_after_rate["rating_editable"] is True
+
+    # Existing rating can be edited until its deadline; rating is not created twice
+    from support.models import Ticket, TicketRating
+
+    assert TicketRating.objects.filter(ticket_id=ticket["id"]).count() == 1
+    edited = request(
+        client,
+        "put",
+        f"tickets/{ticket['id']}/rating",
+        {"rating": 5},
+        revision=ticket_after_rate["row_version"],
+    )
+    assert edited.status_code == 200
+    assert edited.json()["value"] == 5
+    assert TicketRating.objects.filter(ticket_id=ticket["id"]).count() == 1
+
+    # After edit deadline, second attempt / edit is refused
+    TicketRating.objects.filter(ticket_id=ticket["id"]).update(
+        editable_until=timezone.now() - timedelta(days=1)
+    )
+    ticket_expired = client.get(f"/api/v1/tickets/{ticket['id']}").json()
+    assert ticket_expired["rating_available"] is False
+    assert ticket_expired["rating_editable"] is False
+
+    refused = request(
+        client,
+        "put",
+        f"tickets/{ticket['id']}/rating",
+        {"rating": 3},
+        revision=ticket_expired["row_version"],
+    )
+    assert refused.status_code == 409
+    assert refused.json()["code"] == "RATING_WINDOW_CLOSED"
+
+    # A ticket outside the rating window offers no rating action and refuses rating
+    ticket2 = create_ticket(client, request_human=True)
+    request(
+        client,
+        "post",
+        f"tickets/{ticket2['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "STUDENT_CONFIRMED"},
+        revision=ticket2["row_version"],
+    ).json()
+
+    Ticket.objects.filter(pk=ticket2["id"]).update(
+        rating_window_until=timezone.now() - timedelta(days=1)
+    )
+    ticket2_outside = client.get(f"/api/v1/tickets/{ticket2['id']}").json()
+    assert ticket2_outside["rating_available"] is False
+    assert ticket2_outside["rating_editable"] is False
+    assert ticket2_outside["rating"] is None
+
+    refused2 = request(
+        client,
+        "put",
+        f"tickets/{ticket2['id']}/rating",
+        {"rating": 4},
+        revision=ticket2_outside["row_version"],
+    )
+    assert refused2.status_code == 409
+    assert refused2.json()["code"] == "RATING_WINDOW_CLOSED"
+
+
 def test_an_expired_rating_stays_locked_after_a_re_resolution():
     client, _ = student()
     agent_client, agent_user = agent()
