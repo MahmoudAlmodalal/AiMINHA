@@ -51,12 +51,17 @@ OPEN_STATES = ("NEW", "AI_HANDLING", "AWAITING_ADMIN", "AWAITING_STUDENT")
 ACKNOWLEDGEMENT_PHRASES = (
     "we will look into",
     "we are looking into",
+    "we'll look into",
     "we will review",
     "we are reviewing",
+    "we'll review",
     "we will get back to you",
+    "we'll get back to you",
     "thank you for contacting",
     "received your request",
+    "received your ticket",
     "we have received your",
+    "we received your",
     "سنراجع",
     "سنتابع",
     "تم استلام طلبك",
@@ -311,25 +316,32 @@ def _finish_clock(ticket: Ticket, now: Any) -> None:
     moment = now or timezone.now()
     ticket.first_human_response_at = moment
     cycle = _cycle(ticket)
+    cycle_fields = ["responded_at", "state"]
     if cycle is not None:
         cycle.responded_at = moment
         cycle.state = "COMPLETED"
-        cycle.save(update_fields=["responded_at", "state"])
     # A reply after the deadline is a breach the moment it is posted, even when the
     # bounded worker has not run since.
-    if ticket.sla_due_at is not None and moment > ticket.sla_due_at:
-        ticket.sla_breached_at = moment
-        if cycle is not None:
-            cycle.breached_at = moment
-            cycle.save(update_fields=["breached_at"])
-        _event(
-            ticket,
-            "SLA_BREACH",
-            to_state=ticket.state,
-            reason="FIRST_HUMAN_RESPONSE_OVERDUE",
-            now=moment,
-        )
-        audit(None, "support_sla_breach", resource=ticket.pk, reason="LATE_FIRST_RESPONSE")
+    due = ticket.sla_due_at or (cycle.due_at if cycle else None)
+    if due is not None and moment > due:
+        if ticket.sla_breached_at is None:
+            ticket.sla_breached_at = moment
+            if cycle is not None and cycle.breached_at is None:
+                cycle.breached_at = moment
+                cycle_fields.append("breached_at")
+            _event(
+                ticket,
+                "SLA_BREACH",
+                to_state=ticket.state,
+                reason="FIRST_HUMAN_RESPONSE_OVERDUE",
+                now=moment,
+            )
+            audit(None, "support_sla_breach", resource=ticket.pk, reason="LATE_FIRST_RESPONSE")
+        elif cycle is not None and cycle.breached_at is None:
+            cycle.breached_at = ticket.sla_breached_at
+            cycle_fields.append("breached_at")
+    if cycle is not None:
+        cycle.save(update_fields=cycle_fields)
 
 
 def _set_state(
@@ -1102,6 +1114,11 @@ def queue(
 
 def queue_data(ticket: Ticket, actor: Account) -> dict[str, Any]:
     """Queue metadata only: no student identity, subject or message content."""
+    breached = ticket.sla_breached_at is not None or (
+        ticket.first_human_response_at is not None
+        and ticket.sla_due_at is not None
+        and ticket.first_human_response_at > ticket.sla_due_at
+    )
     return {
         "id": str(ticket.pk),
         "state": ticket.state,
@@ -1124,7 +1141,7 @@ def queue_data(ticket: Ticket, actor: Account) -> dict[str, Any]:
             else None
         ),
         "warning": ticket.sla_warning_at is not None,
-        "breached": ticket.sla_breached_at is not None,
+        "breached": breached,
         "row_version": ticket.row_version,
     }
 
@@ -1182,6 +1199,8 @@ def admin_post_message(
     body: str,
     request_human: bool,
     correlation: Any,
+    *,
+    substantive: bool | None = None,
 ) -> dict[str, Any]:
     require_admin(actor, proof, SUPPORT_SCOPE)
     _assigned_ticket(actor, ticket_id)
@@ -1195,22 +1214,36 @@ def admin_post_message(
         now = timezone.now()
         policy = policy_at(now)
         # An acknowledgement is not the substantive human reply that satisfies the
-        # measured obligation. The classification is server-side.
-        substantive = not is_acknowledgement(text)
-        _message(ticket, "ADMIN", text, actor=actor, substantive=substantive, now=now)
+        # measured obligation. The classification is explicit or server-side rule.
+        if substantive is None:
+            is_substantive = not is_acknowledgement(text)
+        else:
+            is_substantive = bool(substantive)
+        _message(ticket, "ADMIN", text, actor=actor, substantive=is_substantive, now=now)
         ticket.row_version += 1
         ticket.updated_at = now
+        was_first = ticket.first_human_response_at is None
         _start_clock(ticket, policy, now)
-        if substantive:
+        if is_substantive:
             _finish_clock(ticket, now)
-            _event(
-                ticket,
-                "FIRST_HUMAN_RESPONSE",
-                to_state=ticket.state,
-                actor=actor,
-                reason="SUBSTANTIVE_REPLY",
-                now=now,
-            )
+            if was_first:
+                _event(
+                    ticket,
+                    "FIRST_HUMAN_RESPONSE",
+                    to_state=ticket.state,
+                    actor=actor,
+                    reason="SUBSTANTIVE_REPLY",
+                    now=now,
+                )
+            else:
+                _event(
+                    ticket,
+                    "MESSAGE_ADDED",
+                    to_state=ticket.state,
+                    actor=actor,
+                    reason="SUBSTANTIVE_REPLY",
+                    now=now,
+                )
         else:
             _event(
                 ticket,
@@ -1440,7 +1473,15 @@ def metrics(actor: Account, proof: IdentitySession, correlation: Any) -> dict[st
     elapsed: list[int] = []
     breaches = 0
     for cycle in cycles:
-        if cycle.breached_at is not None:
+        if (
+            cycle.breached_at is not None
+            or (
+                cycle.responded_at is not None
+                and cycle.due_at is not None
+                and cycle.responded_at > cycle.due_at
+            )
+            or (cycle.ticket and cycle.ticket.sla_breached_at is not None)
+        ):
             breaches += 1
         if cycle.responded_at is not None:
             try:
@@ -1455,7 +1496,7 @@ def metrics(actor: Account, proof: IdentitySession, correlation: Any) -> dict[st
             "by_state": by_state,
             "first_human_responses": sum(1 for cycle in cycles if cycle.responded_at is not None),
             "measured_cycles": len(cycles),
-            "sla_breaches": breaches,
+            "sla_breaches": max(breaches, rows.filter(sla_breached_at__isnull=False).count()),
             "sla_warnings": rows.filter(sla_warning_at__isnull=False).count(),
             "resolved": rows.filter(resolved_at__isnull=False).count(),
             "ratings": len(rated),
@@ -1614,6 +1655,11 @@ def rating_data(rating: TicketRating) -> dict[str, Any]:
 
 
 def cycle_data(cycle: SlaCycle) -> dict[str, Any]:
+    breached = cycle.breached_at is not None or (
+        cycle.responded_at is not None
+        and cycle.due_at is not None
+        and cycle.responded_at > cycle.due_at
+    )
     return {
         "cycle_no": cycle.cycle_no,
         "started_at": cycle.started_at.isoformat().replace("+00:00", "Z"),
@@ -1623,7 +1669,7 @@ def cycle_data(cycle: SlaCycle) -> dict[str, Any]:
         "target_business_minutes": cycle.target_minutes,
         "computed_due_at": cycle.due_at.isoformat().replace("+00:00", "Z"),
         "warning": cycle.warning_at is not None,
-        "breached": cycle.breached_at is not None,
+        "breached": breached,
         "state": cycle.state,
     }
 
@@ -1638,6 +1684,11 @@ def sla_data(ticket: Ticket) -> dict[str, Any]:
         if calendar is not None:
             end = ticket.first_human_response_at or timezone.now()
             elapsed = workcal.business_minutes(calendar, ticket.human_requested_at, end)
+    breached = ticket.sla_breached_at is not None or (
+        ticket.first_human_response_at is not None
+        and ticket.sla_due_at is not None
+        and ticket.first_human_response_at > ticket.sla_due_at
+    )
     return {
         "cycle_no": ticket.sla_cycle_no,
         "human_requested_at": (
@@ -1657,7 +1708,7 @@ def sla_data(ticket: Ticket) -> dict[str, Any]:
         ),
         "elapsed_business_minutes": elapsed,
         "warning": ticket.sla_warning_at is not None,
-        "breached": ticket.sla_breached_at is not None,
+        "breached": breached,
         "met": ticket.first_human_response_at is not None,
         "cycles": [cycle_data(cycle) for cycle in ticket.sla_cycles.order_by("cycle_no")],
     }

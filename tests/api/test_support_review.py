@@ -29,7 +29,7 @@ from private_files.models import StorageLock
 from rest_framework.test import APIClient
 from support import calendar as workcal
 from support import services
-from support.models import SupportCalendar, SupportCalendarHead, Ticket
+from support.models import SlaCycle, SupportCalendar, SupportCalendarHead, Ticket, TicketEvent
 
 pytestmark = pytest.mark.django_db
 PASSWORD = "Synthetic-support-review-passphrase-529!"  # noqa: S105 -- public synthetic fixture.
@@ -1450,8 +1450,64 @@ def test_an_acknowledgement_does_not_satisfy_the_clock_but_a_short_answer_does()
     assign(agent_client, agent_user, ticket)
     agent_reply(agent_client, ticket, "We will look into your issue and reply shortly.")
     assert sla(client, ticket)["met"] is False
+    assert sla(client, ticket)["first_human_response_at"] is None
+    events = list(TicketEvent.objects.filter(ticket_id=ticket["id"]).order_by("sequence"))
+    ack_event = next(e for e in events if e.reason == "AGENT_ACKNOWLEDGED")
+    assert ack_event.kind == "MESSAGE_ADDED"
+
     agent_reply(agent_client, ticket, "Please upload a PNG")
-    assert sla(client, ticket)["met"] is True
+    sla_info = sla(client, ticket)
+    assert sla_info["met"] is True
+    assert sla_info["first_human_response_at"] is not None
+    events = list(TicketEvent.objects.filter(ticket_id=ticket["id"]).order_by("sequence"))
+    substantive_event = next(e for e in events if e.reason == "SUBSTANTIVE_REPLY")
+    assert substantive_event.kind == "FIRST_HUMAN_RESPONSE"
+
+
+def test_reply_classification_by_author_or_agreed_rule():
+    client, _ = student()
+    agent_client, agent_user = agent()
+    ticket = create_ticket(client, request_human=True)
+    assign(agent_client, agent_user, ticket)
+    session = IdentitySession.objects.filter(account=agent_user).first()
+    assert session is not None
+
+    # Author explicitly marks as substantive:
+    services.admin_post_message(
+        agent_user,
+        session,
+        ticket["id"],
+        "We are reviewing your application and need you to upload a PNG.",
+        request_human=False,
+        correlation=uuid.uuid4(),
+        substantive=True,
+    )
+    sla_info = sla(client, ticket)
+    assert sla_info["met"] is True
+    assert sla_info["first_human_response_at"] is not None
+    event = TicketEvent.objects.filter(ticket_id=ticket["id"], kind="FIRST_HUMAN_RESPONSE").first()
+    assert event is not None
+    assert event.reason == "SUBSTANTIVE_REPLY"
+
+    # Subsequent substantive reply records SUBSTANTIVE_REPLY on MESSAGE_ADDED,
+    # not duplicate FIRST_HUMAN_RESPONSE.
+    services.admin_post_message(
+        agent_user,
+        session,
+        ticket["id"],
+        "Also confirm your student ID number.",
+        request_human=False,
+        correlation=uuid.uuid4(),
+        substantive=True,
+    )
+    first_human_events = TicketEvent.objects.filter(
+        ticket_id=ticket["id"], kind="FIRST_HUMAN_RESPONSE"
+    )
+    assert first_human_events.count() == 1
+    second_substantive = TicketEvent.objects.filter(
+        ticket_id=ticket["id"], kind="MESSAGE_ADDED", reason="SUBSTANTIVE_REPLY"
+    ).first()
+    assert second_substantive is not None
 
 
 def test_a_late_first_reply_records_the_breach_immediately():
@@ -1464,8 +1520,70 @@ def test_a_late_first_reply_records_the_breach_immediately():
     value = sla(client, ticket)
     assert value["met"] is True
     assert value["breached"] is True
+    assert value["first_human_response_at"] is not None
     metrics = agent_client.get("/api/v1/admin/support/metrics").json()["tickets"]
     assert metrics["sla_breaches"] >= 1
+
+    # Verify TicketEvent records the breach immediately with reason FIRST_HUMAN_RESPONSE_OVERDUE
+    breach_event = TicketEvent.objects.filter(ticket_id=ticket["id"], kind="SLA_BREACH").first()
+    assert breach_event is not None
+    assert breach_event.reason == "FIRST_HUMAN_RESPONSE_OVERDUE"
+
+    # SlaCycle also records breached_at and state COMPLETED
+    cycle = SlaCycle.objects.filter(ticket_id=ticket["id"], cycle_no=1).first()
+    assert cycle is not None
+    assert cycle.breached_at is not None
+    assert cycle.state == "COMPLETED"
+
+
+def test_automated_answer_never_satisfies_clock_and_waiting_student_preserves_result():
+    client, _ = student()
+    agent_client, agent_user = agent()
+    ticket = create_ticket(client, request_human=False)
+    # AI automated reply
+    ai_response = request(client, "post", f"tickets/{ticket['id']}/ai-replies", {})
+    assert ai_response.status_code == 200, ai_response.content
+    ai_result = ai_response.json()
+    assert ai_result["ai"]["available"] is True
+    clock_state = sla(client, ticket)
+    assert clock_state["first_human_response_at"] is None
+    assert clock_state["met"] is False
+
+    # Now human is requested, starting the measured clock
+    msg_response = request(
+        client,
+        "post",
+        f"tickets/{ticket['id']}/messages",
+        {"body": "I would like to speak to a human.", "request_human": True},
+    )
+    assert msg_response.status_code == 200
+    ticket = client.get(f"/api/v1/tickets/{ticket['id']}").json()
+    clock_state = sla(client, ticket)
+    assert clock_state["human_requested_at"] is not None
+    assert clock_state["first_human_response_at"] is None
+    assert clock_state["met"] is False
+
+    # Human agent replies with substantive answer
+    assign(agent_client, agent_user, ticket)
+    agent_reply(agent_client, ticket, "Please upload a PNG")
+    responded_sla = sla(client, ticket)
+    first_resp_at = responded_sla["first_human_response_at"]
+    assert first_resp_at is not None
+    assert responded_sla["met"] is True
+    elapsed_orig = responded_sla["elapsed_business_minutes"]
+
+    # Student waits, then posts a message afterwards
+    request(
+        client,
+        "post",
+        f"tickets/{ticket['id']}/messages",
+        {"body": "I have uploaded the file.", "request_human": False},
+    )
+    after_wait_sla = sla(client, ticket)
+    # Recorded result has NOT changed
+    assert after_wait_sla["first_human_response_at"] == first_resp_at
+    assert after_wait_sla["elapsed_business_minutes"] == elapsed_orig
+    assert after_wait_sla["met"] is True
 
 
 # --- 13: exact business-hour arithmetic -------------------------------------
