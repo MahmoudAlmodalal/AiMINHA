@@ -1920,6 +1920,183 @@ def test_a_future_policy_does_not_change_todays_tickets():
     assert sla(client, fresh)["target_business_minutes"] == 1440
 
 
+def test_the_moment_the_future_policy_takes_effect():
+    client, student_user = student()
+    agent_client, agent_user = agent()
+    ticket_bound = create_ticket(client, request_human=True)
+    sla_bound_before = sla(client, ticket_bound)
+    assert sla_bound_before["target_business_minutes"] == 1440
+
+    ticket_unbound = create_ticket(client, request_human=False)
+    assert sla(client, ticket_unbound)["target_business_minutes"] is None
+
+    current = agent_client.get("/api/v1/admin/policies/sla/current").json()
+    effective_moment = timezone.now() + timedelta(days=30)
+    response = request(
+        agent_client,
+        "post",
+        "admin/policies/sla",
+        {
+            "timezone": "Asia/Hebron",
+            "working_weekdays": [0, 1, 2, 3, 6],
+            "opens_local": "08:00",
+            "closes_local": "16:00",
+            "holidays": [],
+            "targets": {**DEFAULT_TARGETS, "NORMAL": 60},
+            "ai_daily_messages": 5,
+            "closure_days": 7,
+            "reopen_days": 14,
+            "rating_edit_days": 7,
+            "warning_percent": 80,
+            "effective_at": effective_moment.isoformat(),
+            "reason_code": "Next season working hours.",
+        },
+        revision=current["version"],
+    )
+    assert response.status_code == 201, response.content
+
+    # Advance to the moment the future policy takes effect.
+    with patch("django.utils.timezone.now", return_value=effective_moment):
+        reauth = request(
+            client,
+            "post",
+            "session/login",
+            {"email": student_user.email, "password": PASSWORD},
+        )
+        assert reauth.status_code == 200, reauth.content
+
+        # 1. Fresh ticket created at the effective moment uses the new policy.
+        fresh_future = create_ticket(client, request_human=True)
+        assert sla(client, fresh_future)["target_business_minutes"] == 60
+
+        # 2. Ticket created earlier without target, handled at the moment, uses new policy.
+        msg_response = request(
+            client,
+            "post",
+            f"tickets/{ticket_unbound['id']}/messages",
+            {"body": "Need human support now", "request_human": True},
+        )
+        assert msg_response.status_code == 200, msg_response.content
+        assert sla(client, ticket_unbound)["target_business_minutes"] == 60
+
+        # 3. Ticket bound before effective date stays bound to its original policy.
+        sla_bound_after = sla(client, ticket_bound)
+        assert sla_bound_after["target_business_minutes"] == 1440
+        assert sla_bound_after["computed_due_at"] == sla_bound_before["computed_due_at"]
+
+
+def test_a_present_or_past_policy_takes_effect_immediately():
+    client, _ = student()
+    agent_client, _ = agent()
+
+    ticket_initial = create_ticket(client, request_human=True)
+    assert sla(client, ticket_initial)["target_business_minutes"] == 1440
+
+    # Publish a present policy.
+    current = agent_client.get("/api/v1/admin/policies/sla/current").json()
+    response_present = request(
+        agent_client,
+        "post",
+        "admin/policies/sla",
+        {
+            "timezone": "Asia/Hebron",
+            "working_weekdays": [0, 1, 2, 3, 6],
+            "opens_local": "09:00",
+            "closes_local": "17:00",
+            "holidays": [],
+            "targets": {**DEFAULT_TARGETS, "NORMAL": 120},
+            "ai_daily_messages": 5,
+            "closure_days": 7,
+            "reopen_days": 14,
+            "rating_edit_days": 7,
+            "warning_percent": 80,
+            "effective_at": timezone.now().isoformat(),
+            "reason_code": "Present working policy.",
+        },
+        revision=current["version"],
+    )
+    assert response_present.status_code == 201, response_present.content
+
+    ticket_present = create_ticket(client, request_human=True)
+    assert sla(client, ticket_present)["target_business_minutes"] == 120
+    assert sla(client, ticket_initial)["target_business_minutes"] == 1440
+
+    # Publish a policy with a past effective date.
+    current = agent_client.get("/api/v1/admin/policies/sla/current").json()
+    response_past = request(
+        agent_client,
+        "post",
+        "admin/policies/sla",
+        {
+            "timezone": "Asia/Hebron",
+            "working_weekdays": [0, 1, 2, 3, 6],
+            "opens_local": "09:00",
+            "closes_local": "17:00",
+            "holidays": [],
+            "targets": {**DEFAULT_TARGETS, "NORMAL": 180},
+            "ai_daily_messages": 5,
+            "closure_days": 7,
+            "reopen_days": 14,
+            "rating_edit_days": 7,
+            "warning_percent": 80,
+            "effective_at": (timezone.now() - timedelta(days=5)).isoformat(),
+            "reason_code": "Past effective policy.",
+        },
+        revision=current["version"],
+    )
+    assert response_past.status_code == 201, response_past.content
+
+    ticket_past = create_ticket(client, request_human=True)
+    assert sla(client, ticket_past)["target_business_minutes"] == 180
+    assert sla(client, ticket_initial)["target_business_minutes"] == 1440
+    assert sla(client, ticket_present)["target_business_minutes"] == 120
+
+
+def test_policy_at_selection_resolution():
+    now = timezone.now()
+    t_past = now - timedelta(days=10)
+    t_future = now + timedelta(days=10)
+
+    SupportCalendar.objects.create(
+        version=8001,
+        effective_at=t_past,
+        working_weekdays=[0, 1, 2, 3, 6],
+        opens_local="09:00",
+        closes_local="17:00",
+        targets={**DEFAULT_TARGETS, "NORMAL": 100},
+        reason="P1",
+    )
+    SupportCalendar.objects.create(
+        version=8002,
+        effective_at=t_future,
+        working_weekdays=[0, 1, 2, 3, 6],
+        opens_local="09:00",
+        closes_local="17:00",
+        targets={**DEFAULT_TARGETS, "NORMAL": 200},
+        reason="P2",
+    )
+
+    # Before future date arrives, p1 is used
+    assert services.policy_at(now).version == 8001
+    assert services.policy_at(t_past).version == 8001
+
+    # Once future date arrives, p2 is used
+    assert services.policy_at(t_future).version == 8002
+    assert services.policy_at(t_future + timedelta(days=1)).version == 8002
+
+    # A policy published with past date takes effect immediately
+    SupportCalendar.objects.create(
+        version=8003,
+        effective_at=now - timedelta(days=5),
+        working_weekdays=[0, 1, 2, 3, 6],
+        opens_local="09:00",
+        closes_local="17:00",
+        targets={**DEFAULT_TARGETS, "NORMAL": 300},
+        reason="P3",
+    )
+    assert services.policy_at(now).version == 8003
+
+
 # --- 15: the closure sweep closes every due ticket --------------------------
 
 

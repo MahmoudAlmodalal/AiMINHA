@@ -141,11 +141,7 @@ def head_policy() -> SupportCalendar:
 def policy_at(now: Any) -> SupportCalendar:
     """The calendar policy in force at an instant; a future policy waits for its date."""
     now = now or timezone.now()
-    policy = (
-        SupportCalendar.objects.filter(effective_at__lte=now)
-        .order_by("-effective_at", "-version")
-        .first()
-    )
+    policy = SupportCalendar.objects.filter(effective_at__lte=now).order_by("-version").first()
     if policy is None:
         policy = SupportCalendar.objects.order_by("version").first()
     if policy is None:
@@ -1311,7 +1307,7 @@ def admin_transition(
         if ticket.row_version != expected:
             raise IdentityError("STALE_REVISION", 412, "Reload the current ticket")
         now = timezone.now()
-        policy = policy_at(now)
+        policy = ticket.sla_policy or policy_at(now)
         allowed = {
             "AWAITING_STUDENT": ("AWAITING_ADMIN",),
             "AWAITING_ADMIN": ("AWAITING_STUDENT", "RESOLVED"),
