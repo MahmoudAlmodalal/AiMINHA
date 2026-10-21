@@ -90,13 +90,15 @@ def business_seconds(calendar: WorkingCalendar, start: datetime, end: datetime) 
     if end <= start:
         return 0
     zone = calendar.zone
-    day = start.astimezone(zone).date()
-    last = end.astimezone(zone).date()
+    start_local = start.astimezone(zone)
+    end_local = end.astimezone(zone)
+    day = start_local.date()
+    last = end_local.date()
     total = 0
     while day <= last:
         window = calendar.window(day)
         if window is not None:
-            lower, upper = max(start, window[0]), min(end, window[1])
+            lower, upper = max(start_local, window[0]), min(end_local, window[1])
             if upper > lower:
                 total += int((upper - lower).total_seconds())
         day += timedelta(days=1)
@@ -111,8 +113,8 @@ def add_business_seconds(calendar: WorkingCalendar, start: datetime, seconds: in
         return start
     zone = calendar.zone
     remaining = seconds
-    day = start.astimezone(zone).date()
-    cursor = start
+    cursor = start.astimezone(zone)
+    day = cursor.date()
     for _ in range(MAX_SEARCH_DAYS):
         window = calendar.window(day)
         if window is not None:

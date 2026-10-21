@@ -8,7 +8,9 @@ from support.calendar import (
     CalendarError,
     WorkingCalendar,
     add_business_minutes,
+    add_business_seconds,
     business_minutes,
+    business_seconds,
     calendar_from_policy,
 )
 
@@ -70,22 +72,80 @@ def test_several_working_days_accumulate():
 
 def test_spring_forward_keeps_the_local_window_and_shifts_the_utc_instant():
     # Thursday 2026-03-26 is a working day before the Saturday night transition.
-    due = add_business_minutes(calendar(), local(2026, 3, 26, 16, 0), 240)
+    start = local(2026, 3, 26, 16, 0)
+    due = add_business_minutes(calendar(), start, 240)
     assert due.astimezone(HEBRON).date() == date(2026, 3, 29)
     assert due.astimezone(HEBRON).hour == 12
     # Sunday 2026-03-29 already runs on UTC+03:00.
     assert due.utcoffset() == timedelta(hours=3)
     assert due.astimezone(ZoneInfo("UTC")).hour == 9
+    assert business_minutes(calendar(), start, due) == 240
+    assert business_seconds(calendar(), start, due) == 240 * 60
 
 
 def test_autumn_back_keeps_the_local_window_and_shifts_the_utc_instant():
     # Thursday 2026-10-22 is a working day before the Saturday night transition.
-    due = add_business_minutes(calendar(), local(2026, 10, 22, 16, 0), 240)
+    start = local(2026, 10, 22, 16, 0)
+    due = add_business_minutes(calendar(), start, 240)
     assert due.astimezone(HEBRON).date() == date(2026, 10, 25)
     assert due.astimezone(HEBRON).hour == 12
     # Sunday 2026-10-25 already runs on UTC+02:00.
     assert due.utcoffset() == timedelta(hours=2)
     assert due.astimezone(ZoneInfo("UTC")).hour == 10
+    assert business_minutes(calendar(), start, due) == 240
+    assert business_seconds(calendar(), start, due) == 240 * 60
+
+
+def test_one_business_minute_added_at_seconds_boundary_keeps_seconds():
+    # One business minute added at 16:59:30 lands at 09:00:30 next morning, not 09:01
+    start = local(2026, 10, 19, 16, 59, 30)
+    due = add_business_minutes(calendar(), start, 1)
+    assert due == local(2026, 10, 20, 9, 0, 30)
+    assert add_business_seconds(calendar(), start, 60) == due
+    assert business_seconds(calendar(), start, due) == 60
+    assert business_minutes(calendar(), start, due) == 1
+
+
+def test_overnight_window_crossing_transition_produces_consistent_duration():
+    # An overnight window from 00:00 to 06:00 that permits operations across the transition
+    overnight_calendar = WorkingCalendar(
+        timezone="Asia/Hebron",
+        working_weekdays=(0, 1, 2, 3, 4, 5, 6),
+        opens_local=time(0, 0),
+        closes_local=time(6, 0),
+        holidays=frozenset(),
+    )
+    # Spring transition: Saturday 2026-03-28 (02:00 -> 03:00)
+    start_spring = local(2026, 3, 28, 0, 0)
+    end_spring = local(2026, 3, 28, 6, 0)
+    elapsed_spring = business_seconds(overnight_calendar, start_spring, end_spring)
+
+    # Autumn transition: Saturday 2026-10-24 (02:00 -> 02:00)
+    start_autumn = local(2026, 10, 24, 0, 0)
+    end_autumn = local(2026, 10, 24, 6, 0)
+    elapsed_autumn = business_seconds(overnight_calendar, start_autumn, end_autumn)
+
+    # Standard non-transition overnight
+    start_normal = local(2026, 5, 2, 0, 0)
+    end_normal = local(2026, 5, 2, 6, 0)
+    elapsed_normal = business_seconds(overnight_calendar, start_normal, end_normal)
+
+    # All produce exact and consistent duration (6 working hours = 21600 seconds = 360 minutes)
+    assert elapsed_spring == elapsed_autumn == elapsed_normal == 21600
+    assert business_minutes(overnight_calendar, start_spring, end_spring) == 360
+    assert business_minutes(overnight_calendar, start_autumn, end_autumn) == 360
+
+    # Adding minutes across the overnight window lands on the exact expected time
+    due_spring = add_business_minutes(overnight_calendar, start_spring, 360)
+    assert due_spring == end_spring
+    due_autumn = add_business_minutes(overnight_calendar, start_autumn, 360)
+    assert due_autumn == end_autumn
+
+    # Consistent duration holds whether timestamps are supplied in local time or UTC
+    start_spring_utc = start_spring.astimezone(ZoneInfo("UTC"))
+    end_spring_utc = end_spring.astimezone(ZoneInfo("UTC"))
+    assert business_seconds(overnight_calendar, start_spring_utc, end_spring_utc) == 21600
+    assert add_business_minutes(overnight_calendar, start_spring_utc, 360) == end_spring
 
 
 def test_the_same_local_deadline_maps_to_different_instants_across_transitions():
