@@ -2388,6 +2388,11 @@ def test_a_completed_cycle_stays_readable_after_a_reopen():
     agent_reply(agent_client, ticket, "Please upload a PNG")
     first = sla(client, ticket)
     assert first["cycles"] and first["cycles"][0]["state"] == "COMPLETED"
+    assert first["cycles"][0]["started_at"] is not None
+    assert first["cycles"][0]["responded_at"] is not None
+    assert first["cycles"][0]["target_business_minutes"] is not None
+    assert first["cycles"][0]["computed_due_at"] is not None
+
     closed = request(
         client,
         "post",
@@ -2404,12 +2409,130 @@ def test_a_completed_cycle_stays_readable_after_a_reopen():
     ).json()
     after = sla(client, ticket)
     assert len(after["cycles"]) == 2
-    assert after["cycles"][0]["responded_at"] is not None
+    # Earlier cycle start, response, target and deadline remain readable
     assert after["cycles"][0]["cycle_no"] == 1
+    assert after["cycles"][0]["started_at"] == first["cycles"][0]["started_at"]
+    assert after["cycles"][0]["responded_at"] == first["cycles"][0]["responded_at"]
+    assert (
+        after["cycles"][0]["target_business_minutes"]
+        == first["cycles"][0]["target_business_minutes"]
+    )
+    assert after["cycles"][0]["computed_due_at"] == first["cycles"][0]["computed_due_at"]
+    assert after["cycles"][0]["state"] == "COMPLETED"
+
+    # New cycle is open with fresh start and deadline
+    assert after["cycles"][1]["cycle_no"] == 2
+    assert after["cycles"][1]["started_at"] is not None
+    assert after["cycles"][1]["computed_due_at"] is not None
+    assert (
+        after["cycles"][1]["target_business_minutes"]
+        == first["cycles"][0]["target_business_minutes"]
+    )
+    assert after["cycles"][1]["responded_at"] is None
+    assert after["cycles"][1]["state"] == "OPEN"
     assert reopened["sla"]["cycle_no"] == 2
+
+    # Snapshot of the completed cycle at the moment it finished
+    cycle_1_snapshot = SlaCycle.objects.filter(ticket_id=ticket["id"], cycle_no=1).first()
+    assert cycle_1_snapshot is not None
+    assert cycle_1_snapshot.started_at is not None
+    assert cycle_1_snapshot.responded_at is not None
+    assert cycle_1_snapshot.target_minutes is not None
+    assert cycle_1_snapshot.due_at is not None
+    assert cycle_1_snapshot.state == "COMPLETED"
+
+    # Event log recorded the cycle completion and reopening
+    events = list(TicketEvent.objects.filter(ticket_id=ticket["id"]).order_by("sequence"))
+    event_kinds = [e.kind for e in events]
+    assert "FIRST_HUMAN_RESPONSE" in event_kinds
+    assert "REOPENED" in event_kinds
+
     metrics = agent_client.get("/api/v1/admin/support/metrics").json()["tickets"]
     assert metrics["measured_cycles"] >= 2
     assert metrics["first_human_responses"] >= 1
+
+
+def test_aggregate_metrics_include_finished_and_current_cycles_after_reopen():
+    client, _ = student()
+    agent_client, agent_user = agent()
+    ticket = create_ticket(client, request_human=True)
+    assign(agent_client, agent_user, ticket)
+
+    # Simulate SLA warning and overdue deadline on Cycle 1
+    now = timezone.now()
+    cycle_1 = SlaCycle.objects.filter(ticket_id=ticket["id"], cycle_no=1).first()
+    assert cycle_1 is not None
+    past_due = now - timedelta(minutes=10)
+    warning_time = now - timedelta(minutes=20)
+    cycle_1.warning_at = warning_time
+    cycle_1.due_at = past_due
+    cycle_1.save(update_fields=["warning_at", "due_at"])
+    Ticket.objects.filter(pk=ticket["id"]).update(
+        sla_warning_at=warning_time,
+        sla_due_at=past_due,
+    )
+
+    # Substantive reply after deadline -> finishes cycle 1 with breach
+    agent_reply(agent_client, ticket, "Cycle 1 late substantive response.")
+    cycle_1.refresh_from_db()
+    assert cycle_1.state == "COMPLETED"
+    assert cycle_1.breached_at is not None
+    assert cycle_1.warning_at is not None
+
+    # Student confirms resolution (RESOLVED)
+    rev = client.get(f"/api/v1/tickets/{ticket['id']}").json()["row_version"]
+    closed = request(
+        client,
+        "post",
+        f"tickets/{ticket['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "STUDENT_CONFIRMED"},
+        revision=rev,
+    ).json()
+
+    # Student reopens ticket (AWAITING_ADMIN) -> starts Cycle 2
+    reopened = request(
+        client,
+        "post",
+        f"tickets/{ticket['id']}/transitions",
+        {"to_state": "AWAITING_ADMIN", "reason_code": "STUDENT_REOPENED"},
+        revision=closed["row_version"],
+    ).json()
+    assert reopened["sla"]["cycle_no"] == 2
+
+    # While Cycle 2 is OPEN, aggregate metrics must still include Cycle 1's warning and breach
+    metrics_open = agent_client.get("/api/v1/admin/support/metrics").json()["tickets"]
+    assert metrics_open["sla_breaches"] >= 1
+    assert metrics_open["sla_warnings"] >= 1
+    assert metrics_open["measured_cycles"] >= 2
+    assert metrics_open["first_human_responses"] >= 1
+    assert metrics_open["average_first_response_business_minutes"] is not None
+
+    # In Cycle 2, simulate a warning on Cycle 2
+    cycle_2 = SlaCycle.objects.filter(ticket_id=ticket["id"], cycle_no=2).first()
+    assert cycle_2 is not None
+    cycle_2_warning = timezone.now()
+    cycle_2.warning_at = cycle_2_warning
+    cycle_2.save(update_fields=["warning_at"])
+    Ticket.objects.filter(pk=ticket["id"]).update(sla_warning_at=cycle_2_warning)
+
+    # Agent replies on time for Cycle 2 (before its due_at) -> finishes cycle 2 without breach
+    agent_reply(agent_client, ticket, "Cycle 2 on time substantive response.")
+    cycle_2.refresh_from_db()
+    assert cycle_2.state == "COMPLETED"
+    assert cycle_2.breached_at is None
+    assert cycle_2.warning_at is not None
+
+    # Final aggregate metrics:
+    # - sla_warnings must include BOTH cycle 1 and cycle 2 warnings (>= 2)
+    # - sla_breaches must include cycle 1 breach, and not falsely double-count cycle 2
+    # - first_human_responses must include both cycles (>= 2)
+    # - average_first_response_business_minutes averages both cycles
+    metrics_final = agent_client.get("/api/v1/admin/support/metrics").json()["tickets"]
+    assert metrics_final["sla_warnings"] >= 2
+    assert metrics_final["sla_breaches"] >= 1
+    assert metrics_final["measured_cycles"] >= 2
+    assert metrics_final["first_human_responses"] >= 2
+    assert metrics_final["average_first_response_business_minutes"] is not None
 
 
 # --- 18: impossible calendar values are refused ------------------------------

@@ -1485,24 +1485,33 @@ def metrics(actor: Account, proof: IdentitySession, correlation: Any) -> dict[st
     for state in rows.values_list("state", flat=True):
         by_state[state] = by_state.get(state, 0) + 1
     rated = list(TicketRating.objects.values_list("value", flat=True))
-    cycles = list(SlaCycle.objects.select_related("ticket").all())
+    cycles = list(SlaCycle.objects.select_related("ticket", "ticket__sla_policy").all())
     elapsed: list[int] = []
     breaches = 0
+    warnings = 0
     for cycle in cycles:
-        if (
+        is_current = bool(cycle.ticket and cycle.cycle_no == cycle.ticket.sla_cycle_no)
+        cycle_breached = (
             cycle.breached_at is not None
             or (
                 cycle.responded_at is not None
                 and cycle.due_at is not None
                 and cycle.responded_at > cycle.due_at
             )
-            or (cycle.ticket and cycle.ticket.sla_breached_at is not None)
-        ):
+            or (is_current and cycle.ticket.sla_breached_at is not None)
+        )
+        if cycle_breached:
             breaches += 1
-        if cycle.responded_at is not None:
+        cycle_warned = cycle.warning_at is not None or (
+            is_current and cycle.ticket.sla_warning_at is not None
+        )
+        if cycle_warned:
+            warnings += 1
+        if cycle.responded_at is not None and cycle.ticket:
+            policy = cycle.ticket.sla_policy or policy_at(cycle.started_at)
             try:
-                calendar = _calendar(cycle.ticket.sla_policy)
-            except (IdentityError, AttributeError):
+                calendar = _calendar(policy)
+            except IdentityError:
                 continue
             elapsed.append(workcal.business_minutes(calendar, cycle.started_at, cycle.responded_at))
     audit(actor, "support_metrics_read", correlation=correlation)
@@ -1510,10 +1519,13 @@ def metrics(actor: Account, proof: IdentitySession, correlation: Any) -> dict[st
         "tickets": {
             "total": rows.count(),
             "by_state": by_state,
-            "first_human_responses": sum(1 for cycle in cycles if cycle.responded_at is not None),
-            "measured_cycles": len(cycles),
+            "first_human_responses": max(
+                sum(1 for cycle in cycles if cycle.responded_at is not None),
+                rows.filter(first_human_response_at__isnull=False).count(),
+            ),
+            "measured_cycles": max(len(cycles), rows.filter(sla_cycle_no__gt=0).count()),
             "sla_breaches": max(breaches, rows.filter(sla_breached_at__isnull=False).count()),
-            "sla_warnings": rows.filter(sla_warning_at__isnull=False).count(),
+            "sla_warnings": max(warnings, rows.filter(sla_warning_at__isnull=False).count()),
             "resolved": rows.filter(resolved_at__isnull=False).count(),
             "ratings": len(rated),
             "average_rating": round(sum(rated) / len(rated), 2) if rated else None,
