@@ -22,7 +22,7 @@ from django.utils import timezone
 from identity.models import Account, IdentitySession
 from identity.security import IdentityError, digest
 from PIL import Image
-from privacy.models import PrivacyAudit
+from privacy.models import PrivacyAudit, PrivateAsset
 from private_files import scanner
 from private_files import services as file_services
 from private_files.models import StorageLock
@@ -1697,6 +1697,8 @@ def test_the_student_attach_journey_and_the_unchanged_ledger(private_settings):
     assert share.status_code == 201, share.content
     listed = client.get(f"/api/v1/tickets/{ticket['id']}/attachments").json()["items"]
     assert listed[0]["id"] == share.json()["id"]
+    assert listed[0]["display_name"] == "cv.png"
+    assert listed[0]["state"] == "SHARED"
     assert LedgerEntry.objects.filter(owner=user, kind="DEBIT").count() == 0
 
 
@@ -1711,3 +1713,89 @@ def test_a_student_cannot_share_another_students_file(private_settings):
         client, "post", f"tickets/{ticket['id']}/attachments", {"asset_id": str(asset.pk)}
     )
     assert refused.status_code in (403, 404)
+
+
+def test_student_cannot_attach_unvalidated_or_quarantined_file(private_settings):
+    client, user = student()
+    ticket = create_ticket(client, request_human=True)
+    quarantined = PrivateAsset.objects.create(
+        owner=user,
+        object_version="1",
+        state="QUARANTINED",
+        declared_size=len(png()),
+    )
+    refused = request(
+        client, "post", f"tickets/{ticket['id']}/attachments", {"asset_id": str(quarantined.pk)}
+    )
+    assert refused.status_code in (403, 404)
+
+
+def test_student_cannot_attach_file_outside_library(private_settings):
+    client, user = student()
+    ticket = create_ticket(client, request_human=True)
+    refused = request(
+        client, "post", f"tickets/{ticket['id']}/attachments", {"asset_id": str(uuid.uuid4())}
+    )
+    assert refused.status_code in (403, 404)
+
+
+def test_student_cannot_attach_to_another_students_ticket(private_settings):
+    client, user = student()
+    other_client, _ = student()
+    other_ticket = create_ticket(other_client, request_human=True)
+    asset = file_services.store_bytes(user.pk, "cv.png", "image/png", png(), str(uuid.uuid4()))
+    refused = request(
+        client, "post", f"tickets/{other_ticket['id']}/attachments", {"asset_id": str(asset.pk)}
+    )
+    assert refused.status_code in (403, 404)
+
+
+def test_student_attachment_display_name_and_revocation_stops_agent(private_settings):
+    client, user = student()
+    agent_client, agent_user = agent()
+    ticket = create_ticket(client, request_human=True)
+    asset = file_services.store_bytes(user.pk, "cv.png", "image/png", png(), str(uuid.uuid4()))
+    share_res = request(
+        client, "post", f"tickets/{ticket['id']}/attachments", {"asset_id": str(asset.pk)}
+    )
+    assert share_res.status_code == 201
+    share_id = share_res.json()["id"]
+    assign(agent_client, agent_user, ticket)
+
+    # Agent can read metadata before revocation
+    pre = agent_client.get(f"/api/v1/tickets/{ticket['id']}/attachments/{share_id}")
+    assert pre.status_code == 200
+    assert pre.json()["display_name"] == "cv.png"
+    assert pre.json()["state"] == "SHARED"
+
+    # Student revokes the share
+    revoke = request(
+        client,
+        "delete",
+        f"tickets/{ticket['id']}/attachments/{share_id}",
+        revision=f"share-{share_id}-{share_res.json()['version']}",
+    )
+    assert revoke.status_code == 202
+
+    # Listing on ticket now shows REVOKED and preserves display_name
+    listed = client.get(f"/api/v1/tickets/{ticket['id']}/attachments").json()["items"]
+    assert listed[0]["state"] == "REVOKED"
+    assert listed[0]["display_name"] == "cv.png"
+
+    # Agent is immediately denied metadata and grant
+    denied_meta = agent_client.get(f"/api/v1/tickets/{ticket['id']}/attachments/{share_id}")
+    assert denied_meta.status_code == 403
+
+    denied_grant = request(
+        agent_client,
+        "post",
+        f"tickets/{ticket['id']}/attachments/{share_id}/access-grants",
+        {},
+    )
+    assert denied_grant.status_code == 403
+
+    # Re-sharing the same file on this ticket is refused (409)
+    reshare = request(
+        client, "post", f"tickets/{ticket['id']}/attachments", {"asset_id": str(asset.pk)}
+    )
+    assert reshare.status_code == 409
