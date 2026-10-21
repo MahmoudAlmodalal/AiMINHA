@@ -1360,10 +1360,36 @@ def classify_ticket(
         if not name or len(name) > MAX_CATEGORY:
             raise IdentityError("INVALID_CLASSIFICATION", 400, "A category is required")
         now = timezone.now()
+        previous_priority = ticket.priority
+        has_prior_classification = ticket.events.filter(kind="CLASSIFIED").exists()
+        cycle_measured = ticket.first_human_response_at is not None
+
         ticket.category = name
         ticket.priority = priority
         ticket.row_version += 1
         ticket.updated_at = now
+
+        # An initial classification on first contact binds the authoritative priority
+        # to the first-response target, while still measuring from the original request.
+        # A ticket that already had an explicit priority before assignment, or has
+        # already been classified, or has already been measured, is not retroactively
+        # rewritten.
+        if not cycle_measured and not has_prior_classification and previous_priority == "NORMAL":
+            policy = ticket.sla_policy or policy_at(now)
+            ticket.sla_policy = policy
+            target = int(policy.targets.get(priority, policy.targets.get("NORMAL", 1440)))
+            ticket.sla_target_minutes = target
+            if ticket.human_requested_at is not None:
+                calendar = _calendar(policy)
+                ticket.sla_due_at = workcal.add_business_seconds(
+                    calendar, ticket.human_requested_at, target * 60
+                )
+                cycle = _cycle(ticket)
+                if cycle is not None and cycle.state == "OPEN":
+                    cycle.target_minutes = target
+                    cycle.due_at = ticket.sla_due_at
+                    cycle.save(update_fields=["target_minutes", "due_at"])
+
         _event(
             ticket,
             "CLASSIFIED",

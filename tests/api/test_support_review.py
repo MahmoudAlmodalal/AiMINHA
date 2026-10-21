@@ -2358,6 +2358,140 @@ def test_the_declared_urgency_binds_the_first_response_target():
     assert value["target_business_minutes"] == 240
 
 
+@pytest.mark.parametrize(
+    ("priority", "expected_target"),
+    [
+        ("CRITICAL", 240),
+        ("HIGH", 480),
+        ("NORMAL", 1440),
+        ("LOW", 2880),
+    ],
+)
+def test_first_contact_classification_binds_target_for_each_priority(priority, expected_target):
+    client, _ = student()
+    agent_client, agent_user = agent()
+    ticket = create_ticket(client, request_human=True)
+    before_sla = sla(client, ticket)
+    assert before_sla["target_business_minutes"] == 1440
+    original_requested_at = before_sla["human_requested_at"]
+
+    row = assign(agent_client, agent_user, ticket)
+    response = request(
+        agent_client,
+        "put",
+        f"admin/tickets/{ticket['id']}/classification",
+        {"category": "TECHNICAL", "priority": priority, "reason_code": "FIRST_CONTACT"},
+        revision=row["row_version"],
+    )
+    assert response.status_code == 200, response.content
+    classified = response.json()
+    assert classified["priority"] == priority
+    assert classified["sla"]["target_business_minutes"] == expected_target
+
+    after_sla = sla(client, ticket)
+    assert after_sla["target_business_minutes"] == expected_target
+    assert after_sla["human_requested_at"] == original_requested_at
+    assert len(after_sla["cycles"]) == 1
+    assert after_sla["cycles"][0]["target_business_minutes"] == expected_target
+    assert after_sla["cycles"][0]["started_at"] == original_requested_at
+    assert after_sla["cycles"][0]["computed_due_at"] == after_sla["computed_due_at"]
+
+
+def test_first_contact_classification_on_unrequested_ticket_measures_from_assignment():
+    client, _ = student()
+    agent_client, agent_user = agent()
+    ticket = create_ticket(client, request_human=False)
+    assert sla(client, ticket)["human_requested_at"] is None
+
+    row = assign(agent_client, agent_user, ticket)
+    assigned_sla = sla(client, ticket)
+    assignment_clock_start = assigned_sla["human_requested_at"]
+    assert assignment_clock_start is not None
+    assert assigned_sla["target_business_minutes"] == 1440
+
+    response = request(
+        agent_client,
+        "put",
+        f"admin/tickets/{ticket['id']}/classification",
+        {"category": "TECHNICAL", "priority": "CRITICAL", "reason_code": "FIRST_CONTACT"},
+        revision=row["row_version"],
+    )
+    assert response.status_code == 200, response.content
+    after_sla = sla(client, ticket)
+    assert after_sla["target_business_minutes"] == 240
+    assert after_sla["human_requested_at"] == assignment_clock_start
+
+
+def test_a_later_reclassification_does_not_rewrite_cycle_after_first_contact_classification():
+    client, _ = student()
+    agent_client, agent_user = agent()
+    ticket = create_ticket(client, request_human=True)
+    row = assign(agent_client, agent_user, ticket)
+
+    # First contact classification to HIGH
+    first_res = request(
+        agent_client,
+        "put",
+        f"admin/tickets/{ticket['id']}/classification",
+        {"category": "TECHNICAL", "priority": "HIGH", "reason_code": "FIRST_CONTACT"},
+        revision=row["row_version"],
+    )
+    assert first_res.status_code == 200, first_res.content
+    first_sla = sla(client, ticket)
+    assert first_sla["target_business_minutes"] == 480
+    first_due = first_sla["computed_due_at"]
+
+    # Later re-classification to LOW
+    reclass_res = request(
+        agent_client,
+        "put",
+        f"admin/tickets/{ticket['id']}/classification",
+        {"category": "TECHNICAL", "priority": "LOW", "reason_code": "LATER_RECLASSIFICATION"},
+        revision=first_res.json()["row_version"],
+    )
+    assert reclass_res.status_code == 200, reclass_res.content
+    reclass_ticket = reclass_res.json()
+    assert reclass_ticket["priority"] == "LOW"
+
+    # Measured cycle and target recorded on ticket must match priority in force when cycle started
+    after_sla = sla(client, ticket)
+    assert after_sla["target_business_minutes"] == 480
+    assert after_sla["computed_due_at"] == first_due
+    assert after_sla["cycles"][0]["target_business_minutes"] == 480
+    assert after_sla["cycles"][0]["computed_due_at"] == first_due
+
+
+def test_a_later_reclassification_does_not_rewrite_an_already_measured_cycle():
+    client, _ = student()
+    agent_client, agent_user = agent()
+    ticket = create_ticket(client, request_human=True)
+    assign(agent_client, agent_user, ticket)
+
+    # Agent replies substantively, completing the measured cycle
+    agent_reply(agent_client, ticket, "Please upload a PNG copy of the transcript.")
+    measured_sla = sla(client, ticket)
+    assert measured_sla["cycles"][0]["state"] == "COMPLETED"
+    assert measured_sla["cycles"][0]["responded_at"] is not None
+    assert measured_sla["cycles"][0]["target_business_minutes"] == 1440
+    due_at = measured_sla["cycles"][0]["computed_due_at"]
+
+    # Re-classifying later does not rewrite the completed cycle
+    current_ticket = client.get(f"/api/v1/tickets/{ticket['id']}").json()
+    reclass_res = request(
+        agent_client,
+        "put",
+        f"admin/tickets/{ticket['id']}/classification",
+        {"category": "TECHNICAL", "priority": "CRITICAL", "reason_code": "POST_REPLY_REVIEW"},
+        revision=current_ticket["row_version"],
+    )
+    assert reclass_res.status_code == 200, reclass_res.content
+    after_sla = sla(client, ticket)
+    assert after_sla["target_business_minutes"] == 1440
+    assert after_sla["cycles"][0]["target_business_minutes"] == 1440
+    assert after_sla["cycles"][0]["computed_due_at"] == due_at
+    assert after_sla["cycles"][0]["state"] == "COMPLETED"
+
+
 def test_a_later_reclassification_does_not_rewrite_a_measured_cycle():
     client, _ = student()
     agent_client, agent_user = agent()
@@ -2409,14 +2543,12 @@ def test_a_completed_cycle_stays_readable_after_a_reopen():
     ).json()
     after = sla(client, ticket)
     assert len(after["cycles"]) == 2
+    first_target = first["cycles"][0]["target_business_minutes"]
     # Earlier cycle start, response, target and deadline remain readable
     assert after["cycles"][0]["cycle_no"] == 1
     assert after["cycles"][0]["started_at"] == first["cycles"][0]["started_at"]
     assert after["cycles"][0]["responded_at"] == first["cycles"][0]["responded_at"]
-    assert (
-        after["cycles"][0]["target_business_minutes"]
-        == first["cycles"][0]["target_business_minutes"]
-    )
+    assert after["cycles"][0]["target_business_minutes"] == first_target
     assert after["cycles"][0]["computed_due_at"] == first["cycles"][0]["computed_due_at"]
     assert after["cycles"][0]["state"] == "COMPLETED"
 
@@ -2424,10 +2556,7 @@ def test_a_completed_cycle_stays_readable_after_a_reopen():
     assert after["cycles"][1]["cycle_no"] == 2
     assert after["cycles"][1]["started_at"] is not None
     assert after["cycles"][1]["computed_due_at"] is not None
-    assert (
-        after["cycles"][1]["target_business_minutes"]
-        == first["cycles"][0]["target_business_minutes"]
-    )
+    assert after["cycles"][1]["target_business_minutes"] == first_target
     assert after["cycles"][1]["responded_at"] is None
     assert after["cycles"][1]["state"] == "OPEN"
     assert reopened["sla"]["cycle_no"] == 2
