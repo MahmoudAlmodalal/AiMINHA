@@ -1,8 +1,10 @@
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from identity.serializers import StrictSerializer
 from rest_framework import serializers
 
+from support import calendar as workcal
 from support.models import AUTHOR_KINDS, PRIORITIES, STATES
 
 EVENT_KINDS = [
@@ -85,11 +87,26 @@ class QueueInputSerializer(PageInputSerializer):
 class PolicyInputSerializer(StrictSerializer):
     timezone = serializers.CharField(max_length=100)
     working_weekdays = serializers.ListField(
-        child=serializers.IntegerField(min_value=0, max_value=6), min_length=1, max_length=7
+        child=serializers.IntegerField(min_value=0, max_value=6),
+        min_length=1,
+        max_length=7,
+        error_messages={"min_length": "At least one working weekday is required"},
     )
-    opens_local = serializers.CharField(max_length=5)
-    closes_local = serializers.CharField(max_length=5)
-    holidays = serializers.ListField(child=serializers.CharField(max_length=10), max_length=366)
+    opens_local = serializers.CharField(
+        max_length=5,
+        error_messages={"max_length": "An opening time must be a valid time of day"},
+    )
+    closes_local = serializers.CharField(
+        max_length=5,
+        error_messages={"max_length": "A closing time must be a valid time of day"},
+    )
+    holidays = serializers.ListField(
+        child=serializers.CharField(
+            max_length=10,
+            error_messages={"max_length": "A holiday must be a real date"},
+        ),
+        max_length=366,
+    )
     targets = serializers.DictField(child=serializers.IntegerField(min_value=1, max_value=100000))
     ai_daily_messages = serializers.IntegerField(min_value=1, max_value=1000)
     closure_days = serializers.IntegerField(min_value=1, max_value=365)
@@ -105,6 +122,52 @@ class PolicyInputSerializer(StrictSerializer):
         except (ValueError, ZoneInfoNotFoundError) as exc:
             raise serializers.ValidationError("Use a valid IANA timezone") from exc
         return value
+
+    def validate_opens_local(self, value: str) -> str:
+        try:
+            workcal.parse_clock(value)
+        except (workcal.CalendarError, ValueError) as exc:
+            raise serializers.ValidationError(
+                "An opening time must be a valid time of day"
+            ) from exc
+        return value
+
+    def validate_closes_local(self, value: str) -> str:
+        try:
+            workcal.parse_clock(value)
+        except (workcal.CalendarError, ValueError) as exc:
+            raise serializers.ValidationError("A closing time must be a valid time of day") from exc
+        return value
+
+    def validate_holidays(self, value: list[str]) -> list[str]:
+        for day in value:
+            try:
+                workcal.parse_day(str(day))
+            except (workcal.CalendarError, ValueError) as exc:
+                raise serializers.ValidationError("A holiday must be a real date") from exc
+        return value
+
+    def validate_working_weekdays(self, value: list[int]) -> list[int]:
+        distinct = {int(day) for day in value if 0 <= int(day) <= 6}
+        if not distinct:
+            raise serializers.ValidationError("At least one working weekday is required")
+        return value
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        attrs = super().validate(attrs)
+        opens_raw = attrs.get("opens_local")
+        closes_raw = attrs.get("closes_local")
+        if opens_raw and closes_raw:
+            try:
+                opens = workcal.parse_clock(opens_raw)
+                closes = workcal.parse_clock(closes_raw)
+                if closes <= opens:
+                    raise serializers.ValidationError(
+                        {"closes_local": "Working hours must close after they open"}
+                    )
+            except (workcal.CalendarError, ValueError):
+                pass
+        return attrs
 
 
 class SlaCycleSerializer(serializers.Serializer):

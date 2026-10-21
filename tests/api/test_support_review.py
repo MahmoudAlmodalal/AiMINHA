@@ -2687,16 +2687,151 @@ def test_an_invalid_calendar_value_is_a_client_error():
     }
     for field, value in (
         ("opens_local", "not-a-time"),
+        ("opens_local", "25:00"),
+        ("opens_local", "09:60"),
+        ("closes_local", "not-a-time"),
         ("closes_local", "25:00"),
+        ("closes_local", "17:99"),
         ("holidays", ["2026-02-31"]),
+        ("holidays", ["2026-13-01"]),
+        ("holidays", ["not-a-date"]),
         ("working_weekdays", []),
     ):
         payload = {**base, field: value}
         response = request(
             agent_client, "post", "admin/policies/sla", payload, revision=current["version"]
         )
-        assert response.status_code == 400, (field, response.content)
+        assert response.status_code == 400, (field, value, response.content)
         assert response.json()["code"] in {"INVALID_POLICY", "INVALID_REQUEST"}
+
+
+def test_working_week_leaving_no_working_time_is_refused():
+    agent_client, _ = agent()
+    current = agent_client.get("/api/v1/admin/policies/sla/current").json()
+    base = {
+        "timezone": "Asia/Hebron",
+        "working_weekdays": [0, 1, 2, 3, 6],
+        "opens_local": "09:00",
+        "closes_local": "17:00",
+        "holidays": [],
+        "targets": DEFAULT_TARGETS,
+        "ai_daily_messages": 5,
+        "closure_days": 7,
+        "reopen_days": 14,
+        "rating_edit_days": 7,
+        "warning_percent": 80,
+        "effective_at": timezone.now().isoformat(),
+        "reason_code": "Zero working time probe.",
+    }
+    # Zero minutes per day (opens == closes)
+    payload_zero = {**base, "opens_local": "09:00", "closes_local": "09:00"}
+    resp_zero = request(
+        agent_client, "post", "admin/policies/sla", payload_zero, revision=current["version"]
+    )
+    assert resp_zero.status_code == 400, resp_zero.content
+    assert resp_zero.json()["code"] in {"INVALID_POLICY", "INVALID_REQUEST"}
+
+    # Negative window (opens > closes)
+    payload_inverted = {**base, "opens_local": "17:00", "closes_local": "09:00"}
+    resp_inv = request(
+        agent_client, "post", "admin/policies/sla", payload_inverted, revision=current["version"]
+    )
+    assert resp_inv.status_code == 400, resp_inv.content
+    assert resp_inv.json()["code"] in {"INVALID_POLICY", "INVALID_REQUEST"}
+
+    # No working weekdays at all
+    payload_no_days = {**base, "working_weekdays": []}
+    resp_no_days = request(
+        agent_client, "post", "admin/policies/sla", payload_no_days, revision=current["version"]
+    )
+    assert resp_no_days.status_code == 400, resp_no_days.content
+    assert resp_no_days.json()["code"] in {"INVALID_POLICY", "INVALID_REQUEST"}
+
+
+def test_policy_serializer_names_field_for_each_invalid_shape():
+    from support.serializers import PolicyInputSerializer
+
+    base = {
+        "timezone": "Asia/Hebron",
+        "working_weekdays": [0, 1, 2, 3, 6],
+        "opens_local": "09:00",
+        "closes_local": "17:00",
+        "holidays": [],
+        "targets": DEFAULT_TARGETS,
+        "ai_daily_messages": 5,
+        "closure_days": 7,
+        "reopen_days": 14,
+        "rating_edit_days": 7,
+        "warning_percent": 80,
+        "effective_at": timezone.now().isoformat(),
+        "reason_code": "Serializer field naming probe.",
+    }
+
+    # Opening time not a time
+    for bad_opens in ("not-a-time", "25:00", "09:60"):
+        s = PolicyInputSerializer(data={**base, "opens_local": bad_opens})
+        assert not s.is_valid(), bad_opens
+        assert "opens_local" in s.errors
+
+    # Closing time not a time
+    for bad_closes in ("not-a-time", "25:00", "17:99"):
+        s = PolicyInputSerializer(data={**base, "closes_local": bad_closes})
+        assert not s.is_valid(), bad_closes
+        assert "closes_local" in s.errors
+
+    # Holiday not a real date
+    for bad_holiday in ("2026-02-31", "2026-13-01", "not-a-date"):
+        s = PolicyInputSerializer(data={**base, "holidays": [bad_holiday]})
+        assert not s.is_valid(), bad_holiday
+        assert "holidays" in s.errors
+
+    # Working week with no working time (opens == closes or opens > closes)
+    s_zero = PolicyInputSerializer(data={**base, "opens_local": "09:00", "closes_local": "09:00"})
+    assert not s_zero.is_valid()
+    assert "closes_local" in s_zero.errors
+
+    s_inv = PolicyInputSerializer(data={**base, "opens_local": "17:00", "closes_local": "09:00"})
+    assert not s_inv.is_valid()
+    assert "closes_local" in s_inv.errors
+
+    # Working week with no working days
+    s_no_days = PolicyInputSerializer(data={**base, "working_weekdays": []})
+    assert not s_no_days.is_valid()
+    assert "working_weekdays" in s_no_days.errors
+
+
+def test_a_valid_policy_publish_succeeds_with_shipped_defaults():
+    agent_client, _ = agent()
+    current = agent_client.get("/api/v1/admin/policies/sla/current").json()
+    valid_payload = {
+        "timezone": "Asia/Hebron",
+        "working_weekdays": [6, 0, 1, 2, 3],
+        "opens_local": "09:00",
+        "closes_local": "17:00",
+        "holidays": ["2026-12-25"],
+        "targets": DEFAULT_TARGETS,
+        "ai_daily_messages": 5,
+        "closure_days": 7,
+        "reopen_days": 14,
+        "rating_edit_days": 7,
+        "warning_percent": 80,
+        "effective_at": timezone.now().isoformat(),
+        "reason_code": "Valid working calendar publish.",
+    }
+    response = request(
+        agent_client,
+        "post",
+        "admin/policies/sla",
+        valid_payload,
+        revision=current["version"],
+    )
+    assert response.status_code == 201, response.content
+    published = response.json()
+    assert published["version"] == current["version"] + 1
+    assert published["opens_local"] == "09:00"
+    assert published["closes_local"] == "17:00"
+    assert published["working_weekdays"] == [0, 1, 2, 3, 6]
+    assert "2026-12-25" in published["holidays"]
 
 
 # --- 19: the student attach journey and the ledger stay untouched -----------
