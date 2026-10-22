@@ -2857,15 +2857,77 @@ def test_the_student_attach_journey_and_the_unchanged_ledger(private_settings):
     ticket = create_ticket(client, request_human=True)
     grant_signup(user.pk)
     asset = file_services.store_bytes(user.pk, "cv.png", "image/png", png(), str(uuid.uuid4()))
+
+    # Student fetches owned files from their library to select an owned file
+    files_res = client.get("/api/v1/files")
+    assert files_res.status_code == 200, files_res.content
+    owned_files = files_res.json()["items"]
+    assert any(f["id"] == str(asset.pk) for f in owned_files)
+    selected_file = next(
+        f for f in owned_files if f["id"] == str(asset.pk) and f["state"] == "ACCEPTED"
+    )
+
+    # Student confirms and attaches the selected owned file to the ticket
     share = request(
-        client, "post", f"tickets/{ticket['id']}/attachments", {"asset_id": str(asset.pk)}
+        client, "post", f"tickets/{ticket['id']}/attachments", {"asset_id": selected_file["id"]}
     )
     assert share.status_code == 201, share.content
+
+    # The attachment appears on the ticket
     listed = client.get(f"/api/v1/tickets/{ticket['id']}/attachments").json()["items"]
     assert listed[0]["id"] == share.json()["id"]
+    assert listed[0]["asset_id"] == selected_file["id"]
     assert listed[0]["display_name"] == "cv.png"
     assert listed[0]["state"] == "SHARED"
     assert LedgerEntry.objects.filter(owner=user, kind="DEBIT").count() == 0
+
+
+def test_first_rating_journey_from_newly_resolved_ticket():
+    from support.models import TicketRating
+
+    client, _ = student()
+    agent_client, agent_user = agent()
+    ticket = create_ticket(client, request_human=True)
+    row = assign(agent_client, agent_user, ticket)
+
+    # Agent resolves the ticket
+    resolved = request(
+        agent_client,
+        "post",
+        f"admin/tickets/{ticket['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "ANSWERED"},
+        revision=row["row_version"],
+    )
+    assert resolved.status_code == 200, resolved.content
+    assert resolved.json()["state"] == "RESOLVED"
+    assert resolved.json()["resolved_at"] is not None
+
+    # Student inspects the newly resolved ticket: rating is available for first rating
+    ticket_detail = client.get(f"/api/v1/tickets/{ticket['id']}").json()
+    assert ticket_detail["state"] == "RESOLVED"
+    assert ticket_detail["rating"] is None
+    assert ticket_detail["rating_available"] is True
+    assert ticket_detail["rating_editable"] is False
+    assert ticket_detail["rating_window_until"] is not None
+
+    # Student gives their first rating
+    rated = request(
+        client,
+        "put",
+        f"tickets/{ticket['id']}/rating",
+        {"rating": 5},
+        revision=ticket_detail["row_version"],
+    )
+    assert rated.status_code == 200, rated.content
+    assert rated.json()["value"] == 5
+
+    # Verification: rating is recorded, no longer available for first rating, now editable
+    after = client.get(f"/api/v1/tickets/{ticket['id']}").json()
+    assert after["rating"] == 5
+    assert after["rating_available"] is False
+    assert after["rating_editable"] is True
+    assert TicketRating.objects.filter(ticket_id=ticket["id"]).count() == 1
+    assert TicketRating.objects.get(ticket_id=ticket["id"]).value == 5
 
 
 def test_a_student_cannot_share_another_students_file(private_settings):
@@ -2925,8 +2987,15 @@ def test_student_attachment_display_name_and_revocation_stops_agent(private_sett
         client, "post", f"tickets/{ticket['id']}/attachments", {"asset_id": str(asset.pk)}
     )
     assert share_res.status_code == 201
-    share_id = share_res.json()["id"]
     assign(agent_client, agent_user, ticket)
+
+    # Agent obtains attachment identifier through assigned agent's own listing,
+    # NOT through the student's share-creation response
+    agent_listing = agent_client.get(f"/api/v1/admin/tickets/{ticket['id']}/attachments")
+    assert agent_listing.status_code == 200, agent_listing.content
+    agent_items = agent_listing.json()["items"]
+    assert len(agent_items) == 1
+    share_id = agent_items[0]["id"]
 
     # Agent can read metadata before revocation
     pre = agent_client.get(f"/api/v1/tickets/{ticket['id']}/attachments/{share_id}")
@@ -2934,12 +3003,15 @@ def test_student_attachment_display_name_and_revocation_stops_agent(private_sett
     assert pre.json()["display_name"] == "cv.png"
     assert pre.json()["state"] == "SHARED"
 
-    # Student revokes the share
+    # Student discovers attachment to revoke via their own ticket listing
+    student_items = client.get(f"/api/v1/tickets/{ticket['id']}/attachments").json()["items"]
+    student_share = student_items[0]
+    assert student_share["id"] == share_id
     revoke = request(
         client,
         "delete",
-        f"tickets/{ticket['id']}/attachments/{share_id}",
-        revision=f"share-{share_id}-{share_res.json()['version']}",
+        f"tickets/{ticket['id']}/attachments/{student_share['id']}",
+        revision=f"share-{student_share['id']}-{student_share['version']}",
     )
     assert revoke.status_code == 202
 
