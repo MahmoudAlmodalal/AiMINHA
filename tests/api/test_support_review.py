@@ -1707,6 +1707,52 @@ def test_ticket_lifecycle_full_sequence_history_is_append_only():
     assert any(kind == "REOPENED" for _, _, kind, _ in state_transitions)
 
 
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_lifecycle_operations_preserve_single_winner_and_reject_stale_writer():
+    client, user = student()
+    agent_client, agent_user = agent()
+    ticket = create_ticket(client, request_human=True)
+    assign(agent_client, agent_user, ticket)
+    agent_reply(agent_client, ticket, "Substantive reply.")
+    resolved = request(
+        agent_client,
+        "post",
+        f"admin/tickets/{ticket['id']}/transitions",
+        {"to_state": "RESOLVED", "reason_code": "ANSWERED"},
+        revision=client.get(f"/api/v1/tickets/{ticket['id']}").json()["row_version"],
+    ).json()
+
+    rev = resolved["row_version"]
+    session = IdentitySession.objects.filter(account=user).first()
+    outcomes = race(
+        lambda: services.student_transition(
+            user,
+            session,
+            ticket["id"],
+            "AWAITING_ADMIN",
+            "STUDENT_OBJECTED",
+            rev,
+            str(uuid.uuid4()),
+        ),
+        lambda: services.student_transition(
+            user,
+            session,
+            ticket["id"],
+            "AWAITING_ADMIN",
+            "STUDENT_OBJECTED",
+            rev,
+            str(uuid.uuid4()),
+        ),
+    )
+    assert outcomes.count("STALE_REVISION") == 1
+    successful = [o for o in outcomes if isinstance(o, dict)]
+    assert len(successful) == 1
+    assert successful[0]["state"] == "AWAITING_ADMIN"
+    ticket_row = Ticket.objects.get(pk=ticket["id"])
+    assert ticket_row.state == "AWAITING_ADMIN"
+    assert ticket_row.row_version == rev + 1
+
+
 # --- 12: the first human response clock -------------------------------------
 
 
