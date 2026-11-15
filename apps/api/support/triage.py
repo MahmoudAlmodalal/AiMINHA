@@ -16,6 +16,7 @@ CATEGORIES = [
     "SCHOLARSHIP",
     "ELIGIBILITY",
     "PAYMENTS",
+    "SECURITY",
     "OTHER",
 ]
 HANDOFF_REASONS = [
@@ -35,6 +36,8 @@ _TERMS: dict[str, tuple[str, ...]] = {
     "PAYMENTS": (
         "payment",
         "pay ",
+        "financial",
+        "finance",
         "credits",
         "credit balance",
         "transfer",
@@ -51,12 +54,16 @@ _TERMS: dict[str, tuple[str, ...]] = {
         "إيصال",
         "فاتورة",
         "مبلغ",
+        "مالي",
+        "مالية",
+        "تمويل",
     ),
     "SECURITY": (
         "password",
         "otp",
         "two-factor",
         "2fa",
+        "security",
         "hacked",
         "stolen",
         "phishing",
@@ -66,6 +73,9 @@ _TERMS: dict[str, tuple[str, ...]] = {
         "كلمة سر",
         "كلمة المرور",
         "رمز التحقق",
+        "أمان",
+        "أمني",
+        "أمنية",
         "تم اختراق",
         "اختراق",
         "تصيد",
@@ -202,6 +212,16 @@ def _haystack(context: TriageContext) -> str:
     return " ".join((context.subject, context.category, *context.messages)).lower()
 
 
+def detect_sensitive_topics(text: str) -> list[str]:
+    """Detect sensitive financial and security subjects independently of category ranking."""
+    topics: list[str] = []
+    if any(term in text for term in _TERMS["PAYMENTS"]):
+        topics.append("FINANCIAL_TOPIC")
+    if any(term in text for term in _TERMS["SECURITY"]):
+        topics.append("SECURITY_TOPIC")
+    return topics
+
+
 def classify(context: TriageContext) -> TriageOutcome:
     """Suggest a category and priority, and decide whether a human is required."""
     if not context.messages and len(context.subject.strip()) < 12:
@@ -222,20 +242,20 @@ def classify(context: TriageContext) -> TriageOutcome:
         confidence = min(MAX_CONFIDENCE, 3500 + 2000 * matches[0][1])
     priority = "NORMAL"
     # A sensitive subject is decided on its own terms, never by the category ranking.
-    financial = any(term in text for term in _TERMS["PAYMENTS"])
-    security = any(term in text for term in _TERMS["SECURITY"])
+    sensitive = detect_sensitive_topics(text)
+    reasons.extend(sensitive)
     deadline = any(term in text for term in _DEADLINE_TERMS)
-    if financial:
-        reasons.append("FINANCIAL_TOPIC")
-    if security:
-        reasons.append("SECURITY_TOPIC")
     if deadline:
         reasons.append("CRITICAL_DEADLINE")
-    if financial or security:
+    if sensitive:
         priority = "HIGH"
     if deadline:
         priority = "CRITICAL"
-    if category == "OTHER" or confidence < CONFIDENCE_THRESHOLD:
+    if (
+        not sensitive
+        and not deadline
+        and (category == "OTHER" or confidence < CONFIDENCE_THRESHOLD)
+    ):
         reasons.append("LOW_CONFIDENCE")
     handoff = bool(reasons)
     if handoff and priority == "NORMAL" and "LOW_CONFIDENCE" in reasons:

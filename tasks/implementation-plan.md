@@ -240,8 +240,12 @@ human response is measured on an administrator working calendar (default
 Sun–Thu 09:00–17:00 Asia/Hebron with holidays, 4/8/24/48 business-hour targets);
 the clock starts on the human request or handoff, ends on the first substantive
 human reply, is never satisfied by an automated answer and is not distorted by
-waiting for the student. Resolution, seven-day quiet-period closure, fourteen-day
-reopening and one rating editable for seven days are implemented.
+waiting for the student (transition to AWAITING_STUDENT and return to AWAITING_ADMIN
+on student reply preserves the recorded first human response metric). Resolution
+is not closure: student confirmation accepts the answer without immediate closure;
+closure occurs only when the seven-day quiet period expires without student objection
+via worker sweep; fourteen-day reopening and one rating editable for seven days are
+implemented, with expired ratings staying locked after reopening.
 
 Ticket attachments are explicit, revocable shares of a student-owned asset,
 readable only by the currently assigned agent with an audit trail; the private
@@ -257,17 +261,25 @@ two consecutive failures, financial/security topics or critical deadline. The
 experiment is bounded to five free AI messages per student per day inside the
 shared global AI budget, and no AI path can move a credit balance.
 
-Local PostgreSQL verification passed 756 backend tests (50 new support cases)
-with five pre-existing actual-scanner skips because ClamAV is unavailable here,
-plus eight client tests. Static/type/contracts/migration/secret checks, the
-production build, the base and identity HTTP smokes and a new real-HTTP support
-smoke passed. The deterministic local triage is an engineering choice forced by
-the current provider-approval state and is not a model capability. Provider-backed
-triage, staffing evidence behind the experimental targets, a production scheduler,
-DB-role/RLS/load evidence, legal erasure/retention review for support data, the
-Phase15 administrator console and release signoff remain external gates. See
-[report13](phase-reports/13.md), [scope](../docs/specs/phase-13-support-sla.md)
-and [ADR0017](../docs/adr/0017-support-sla-and-ai-triage.md). Only Phase13's
+Local PostgreSQL verification passed 129 support tests in the standard gate command
+(`.venv/bin/pytest -q --show-capture=no tests/api/test_support_review.py tests/api/test_support_sla.py tests/api/test_support.py`),
+comprising 76 review regression cases in `test_support_review.py`, 36 cases in
+`test_support.py`, and 17 cases in `test_support_sla.py`. Stated coverage reflects
+what the suite executes, specifically including: expired rating after a reopen,
+late replies between worker ticks, concurrent lifecycle operations, mixed-topic
+handoff, MFA expiry, quota and idempotency under concurrency, and the initial-rating
+journey. Lint (`ruff check`/`ruff format --check`), typecheck (`mypy`), Django
+system check (`check --fail-level WARNING`), `makemigrations --check --dry-run`,
+and `git diff --check` passed. The full backend test suite, npm gates, and smoke
+scripts are run once per wave by the parent harness and were not run in this ticket.
+Real ClamAV was unavailable (actual-scanner cases skipped). The deterministic local
+triage is an engineering choice forced by the current provider-approval state and is
+not a model capability. Provider-backed triage, staffing evidence behind the
+experimental targets, a production scheduler, DB-role/RLS/load evidence, legal
+erasure/retention review for support data, the Phase15 administrator console and
+release signoff remain external gates. See [report13](phase-reports/13.md),
+[scope](../docs/specs/phase-13-support-sla.md) and
+[ADR0017](../docs/adr/0017-support-sla-and-ai-triage.md). Only Phase13's
 current outcome changes; earlier phases and Phases14–17 are preserved. No commit,
 push, deployment, paid resource or real provider call was performed; the working
 tree holds this bounded Phase13 change only and the branch remains at the Phase12

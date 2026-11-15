@@ -53,17 +53,19 @@ class WorkingCalendar:
 
 def parse_clock(value: str) -> time:
     try:
-        parsed = time.fromisoformat(value)
+        parsed = time.fromisoformat(str(value))
     except (TypeError, ValueError) as exc:
         raise CalendarError("A local clock time is required") from exc
     if parsed.second or parsed.microsecond:
         raise CalendarError("A local clock time has minute precision")
+    if parsed.tzinfo is not None:
+        raise CalendarError("A local clock time cannot specify a timezone")
     return parsed
 
 
 def parse_day(value: str) -> date:
     try:
-        return date.fromisoformat(value)
+        return date.fromisoformat(str(value))
     except (TypeError, ValueError) as exc:
         raise CalendarError("A calendar date is required") from exc
 
@@ -74,11 +76,15 @@ def calendar_from_policy(policy: object) -> WorkingCalendar:
     if not working or any(day < 0 or day > 6 for day in working):
         raise CalendarError("At least one working weekday is required")
     holidays = frozenset(parse_day(str(day)) for day in policy.holidays)  # type: ignore[attr-defined]
+    opens = parse_clock(str(policy.opens_local))  # type: ignore[attr-defined]
+    closes = parse_clock(str(policy.closes_local))  # type: ignore[attr-defined]
+    if closes <= opens:
+        raise CalendarError("A working day must close after it opens")
     return WorkingCalendar(
         timezone=str(policy.timezone),  # type: ignore[attr-defined]
         working_weekdays=working,
-        opens_local=parse_clock(str(policy.opens_local)),  # type: ignore[attr-defined]
-        closes_local=parse_clock(str(policy.closes_local)),  # type: ignore[attr-defined]
+        opens_local=opens,
+        closes_local=closes,
         holidays=holidays,
     )
 
@@ -89,14 +95,20 @@ def business_seconds(calendar: WorkingCalendar, start: datetime, end: datetime) 
         raise CalendarError("Business clocks require aware timestamps")
     if end <= start:
         return 0
+    if not calendar.working_weekdays:
+        return 0
+    if calendar.closes_local <= calendar.opens_local:
+        raise CalendarError("A working day must close after it opens")
     zone = calendar.zone
-    day = start.astimezone(zone).date()
-    last = end.astimezone(zone).date()
+    start_local = start.astimezone(zone)
+    end_local = end.astimezone(zone)
+    day = start_local.date()
+    last = end_local.date()
     total = 0
     while day <= last:
         window = calendar.window(day)
         if window is not None:
-            lower, upper = max(start, window[0]), min(end, window[1])
+            lower, upper = max(start_local, window[0]), min(end_local, window[1])
             if upper > lower:
                 total += int((upper - lower).total_seconds())
         day += timedelta(days=1)
@@ -109,10 +121,12 @@ def add_business_seconds(calendar: WorkingCalendar, start: datetime, seconds: in
         raise CalendarError("Business clocks require aware timestamps")
     if seconds <= 0:
         return start
+    if not calendar.working_weekdays or calendar.closes_local <= calendar.opens_local:
+        raise CalendarError("The requested working time is outside the supported horizon")
     zone = calendar.zone
     remaining = seconds
-    day = start.astimezone(zone).date()
-    cursor = start
+    cursor = start.astimezone(zone)
+    day = cursor.date()
     for _ in range(MAX_SEARCH_DAYS):
         window = calendar.window(day)
         if window is not None:
