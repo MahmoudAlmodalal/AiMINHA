@@ -259,15 +259,16 @@ def test_bounded_warning_sweeps_skip_ineligible_earlier_due_cycles_and_make_prog
 def test_warning_deadline_keeps_fractional_seconds_until_display():
     client, _ = student()
     admin, _ = agent()
+    start = timezone.now().replace(hour=12, minute=0, second=0, microsecond=0)
     publish(
         admin,
+        effective_at=(start - timedelta(hours=1)).isoformat(),
         working_weekdays=list(range(7)),
         opens_local="00:00",
         closes_local="23:59",
         warning_percent=1,
         targets={p: 1 for p in services.PRIORITIES},
     )
-    start = timezone.now().replace(hour=12, minute=0, second=0, microsecond=0)
     with patch("support.services.timezone.now", return_value=start):
         ticket = create_ticket(client, request_human=True)
     cycle = SlaCycle.objects.get(ticket_id=ticket["id"])

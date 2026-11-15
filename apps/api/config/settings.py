@@ -81,6 +81,7 @@ INSTALLED_APPS = [
     "applications",
     "notifications",
     "support",
+    "extension",
 ]
 AUTH_USER_MODEL = "identity.Account"
 MIDDLEWARE = [
@@ -90,6 +91,7 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.middleware.common.CommonMiddleware",
     "private_files.upload.BoundedUploadMiddleware",
+    "extension.middleware.ExtensionCsrfMiddleware",
     "core.middleware.StrictCsrfMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
@@ -210,6 +212,7 @@ SPECTACULAR_SETTINGS = {
         "OriginEnum": ["MANUAL", "IMPORT"],
         "LocaleEnum": ["ar", "en"],
         "CatalogDeadlineKindEnum": ["UNKNOWN", "ROLLING", "DATE_ONLY", "CONFIRMED"],
+        "PortalStatusEnum": "extension.models.PermittedPortal.Status",
     },
     "SERVE_INCLUDE_SCHEMA": False,
     "POSTPROCESSING_HOOKS": [

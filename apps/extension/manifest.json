@@ -1,6 +1,29 @@
 {
   "manifest_version": 3,
-  "name": "MinhaAI development scaffold",
-  "version": "0.0.1",
-  "description": "Inactive Phase 05 scaffold. No page access, data collection or autofill."
+  "name": "MinhaAI Scholarship Assistant",
+  "version": "0.1.0",
+  "description": "Review-only assisted autofill companion for scholarship applications.",
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "MinhaAI Assistant"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content/content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "permissions": [
+    "storage",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ]
 }
