@@ -257,18 +257,38 @@ two consecutive failures, financial/security topics or critical deadline. The
 experiment is bounded to five free AI messages per student per day inside the
 shared global AI budget, and no AI path can move a credit balance.
 
-Local PostgreSQL verification passed 756 backend tests (50 new support cases)
-with five pre-existing actual-scanner skips because ClamAV is unavailable here,
-plus eight client tests. Static/type/contracts/migration/secret checks, the
-production build, the base and identity HTTP smokes and a new real-HTTP support
-smoke passed. The deterministic local triage is an engineering choice forced by
+Local PostgreSQL verification passed 800 backend tests (82 new support cases
+plus the landed review-fix regressions) with five pre-existing actual-scanner skips
+because ClamAV is unavailable here, plus eight client tests. The backend gates ran
+on an isolated synthetic database because a concurrent review-fix wave used the
+default one; two earlier full-suite runs failed only on that shared-database
+interference and are recorded as such in the report. Static/type/contracts/
+migration/secret checks, the production build, the base and identity HTTP smokes and
+a new real-HTTP support smoke passed. The deterministic local triage is an engineering choice forced by
 the current provider-approval state and is not a model capability. Provider-backed
 triage, staffing evidence behind the experimental targets, a production scheduler,
 DB-role/RLS/load evidence, legal erasure/retention review for support data, the
 Phase15 administrator console and release signoff remain external gates. See
 [report13](phase-reports/13.md), [scope](../docs/specs/phase-13-support-sla.md)
 and [ADR0017](../docs/adr/0017-support-sla-and-ai-triage.md). Only Phase13's
-current outcome changes; earlier phases and Phases14–17 are preserved. No commit,
-push, deployment, paid resource or real provider call was performed; the working
-tree holds this bounded Phase13 change only and the branch remains at the Phase12
-baseline.
+current outcome changes; earlier phases and Phases14–17 are preserved. The branch
+carries the Phase13 implementation and the landed review-fix commits; no push,
+deployment, paid resource or real provider call was performed.
+
+## Reviewed remediation — 2026-10-21
+
+The owner approved the cross-project corrective [specification](../docs/specs/review-remediation.md)
+and publication as [issue #22](https://github.com/MahmoudAlmodalal/AiMINHA/issues/22).
+The fixes cover existing identity, collection discovery, document intents, shared
+AI budgets, support lifecycle and SLA evidence/history/calendar processing.
+Concurrent frontend and overlapping Phase13 work is preserved. Phases14–17 remain
+outside this authorization. See [ADR0018](../docs/adr/0018-review-remediation.md)
+and the [remediation report](phase-reports/13-review-remediation.md) for exact
+verification, scanner skips and remaining external gates. No commit, push, merge
+or deployment is authorized by this corrective scope.
+
+Local validation passed: 842 backend tests with five existing scanner skips,
+14 client tests and seven automated browser/ingress checks; normal static,
+contract, migration and production-build gates passed. The migration was applied
+to the local development database. Existing unknown historical bindings remain
+explicitly unknown; actual scanner and external release approvals stay gated.

@@ -6,6 +6,7 @@ from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
+from core.pagination import cursor_page
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
@@ -175,11 +176,11 @@ def read_document(
 
 @transaction.atomic
 def list_documents(
-    user: Account, proof: IdentitySession, correlation: Any = None
-) -> list[Document]:
+    user: Account, proof: IdentitySession, correlation: Any = None, query: Any = None
+) -> tuple[list[Document], str | None]:
     user = student(user, proof)
     audit(user, "document_library_list", correlation=correlation)
-    return list(Document.objects.filter(owner=user).select_related("current").order_by("pk")[:100])
+    return cursor_page(Document.objects.filter(owner=user).select_related("current"), query or {})
 
 
 def check_revision(document: Document, expected: int) -> None:

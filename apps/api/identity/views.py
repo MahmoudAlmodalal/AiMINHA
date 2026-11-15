@@ -2,6 +2,7 @@ from typing import Any
 from uuid import UUID
 
 from core.errors import ProblemSerializer
+from core.pagination import CursorQuerySerializer, cursor_page
 from django.contrib.auth import logout
 from django.db import transaction
 from django.middleware.csrf import get_token
@@ -75,7 +76,7 @@ class IdentityView(APIView):
         return {"accepted": True, "correlation_id": self.request.correlation_id}
 
     def limit(self, name: str, email: str | None = None) -> None:
-        throttle(name + ":ip", self.request.META.get("REMOTE_ADDR", "unknown"))
+        throttle(name + ":ip", self.request.client_address)
         if email:
             throttle(name + ":identity", email.strip().lower())
 
@@ -430,16 +431,20 @@ class FilesView(IdentityView):
     permission_classes = [VerifiedAdult]
 
     @extend_schema(
-        operation_id="listOwnFileMetadata", responses={200: dto.FilePageSerializer, **ERRORS}
+        operation_id="listOwnFileMetadata",
+        parameters=[CursorQuerySerializer],
+        responses={200: dto.FilePageSerializer, **ERRORS},
     )
     def get(self, request: Any) -> Response:
         with transaction.atomic():
             actor = Account.objects.select_for_update().get(pk=request.user.pk)
             require_student(actor)
             audit(actor, "private_file_library_list", correlation=request.correlation_id)
-            rows = list(PrivateAsset.objects.filter(owner=actor).order_by("pk")[:100])
+            rows, next_cursor = cursor_page(
+                PrivateAsset.objects.filter(owner=actor), request.query_params
+            )
             return Response(
-                {"items": [privacy.asset_data(row) for row in rows], "next_cursor": None}
+                {"items": [privacy.asset_data(row) for row in rows], "next_cursor": next_cursor}
             )
 
 

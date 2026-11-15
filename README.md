@@ -17,6 +17,10 @@ Open [Arabic](http://127.0.0.1:3000/ar) or [English](http://127.0.0.1:3000/en). 
 
 `make setup` creates `.env` with randomly generated local Django/database credentials and mode 0600. It preserves any existing `.env`, creates `.venv`, installs the version-locked Python requirements and runs `npm ci` from the npm lockfile. `.env.example` contains placeholders only. Never commit `.env`. If you copied the example manually, generate new values locally before starting; placeholders are rejected. Existing environment variables override `.env` without being printed.
 
+Run `make env` when upgrading an existing local checkout: it adds a missing generated
+`MINHAAI_INGRESS_SECRET` without replacing the other settings. The Next server and
+Django must share this secret to authenticate the socket-derived client address.
+
 `make db-stop` preserves the database volume. Changing `.env`'s password does not change an already initialized PostgreSQL role; update it using your local database administration workflow. No target deletes data or volumes.
 
 ## PostgreSQL without Docker
@@ -36,6 +40,15 @@ make worker-check
 
 `make build` produces the frontend production build. With ports 3000/8000 free, `make smoke` temporarily starts that build and Django, exercises both language pages and the real API rewrite, verifies liveness and safe 404 handling, then stops only its own processes. Liveness asserts the process can respond; it deliberately does not reveal configuration or promise database/provider readiness. `make worker-check` separately probes PostgreSQL then exits; ordinary worker execution is disabled.
 
+`npx playwright install chromium` installs the browser used by `make test-browser`.
+That target builds for a disposable API on port 8007, starts the actual Next origin
+on port 3007, and runs Arabic/English deletion, document, library and support flows.
+It creates and drops only its own `test_minha_browser_*` PostgreSQL database and
+uses synthetic accounts and retention evidence; it never enables private AI or a
+real scanner. Separate socket source addresses verify ingress throttling and
+forged forwarding headers. The PostgreSQL role needs `CREATEDB`; both ports must
+be free. Rebuild normally afterward for the ordinary port 8000 API rewrite.
+
 If the environment cannot run PostgreSQL, `make unit` explicitly selects tests without a database and `make smoke-liveness` boots the same WSGI application without the development server's database preflight. These partial checks never substitute for `make test`, `make migrate` or the ordinary smoke gate. CI always runs the complete checks; it never silently skips PostgreSQL.
 
 After changing annotated API serializers/views, run `make contracts` and review `packages/contracts/openapi.json` and `src/generated.ts`. `make contracts-check` regenerates in a temporary directory and fails on stale artifacts. [ADR 0009](docs/adr/0009-bootstrap-runtime-contract.md) explains how the runtime subset is checked against the future [architecture OpenAPI](docs/architecture/openapi.json). Schema generation is CLI-only; no public schema/admin endpoint exists.
@@ -44,7 +57,17 @@ Python dependency updates: use pip-tools 7.6.2 in a development environment, edi
 
 ## Security boundaries and CI
 
-Development uses one browser origin: Next forwards `/api/*` to Django. There is no CORS access grant. Django validates exact allowed hosts and CSRF origins and enforces CSRF even for anonymous unsafe DRF requests. Host-only HttpOnly SameSite=Lax cookies use a documented non-Secure **local HTTP exception** only with `MINHAAI_ENV=local`; other modes require HTTPS origins, Secure `__Host-` cookies and HTTPS redirects. This scaffold is not an approved production ingress. Next reads no backend `.env`; its server-only `API_INTERNAL_ORIGIN` defaults to `http://127.0.0.1:8000`. Export that process variable explicitly when changing the rewrite target, then rebuild because rewrites are fixed at build time. No provider/storage secret belongs in Next or `NEXT_PUBLIC_*` variables.
+Development uses one browser origin: Next forwards `/api/*` to Django. There is no CORS access grant. Django validates exact allowed hosts and CSRF origins and enforces CSRF even for anonymous unsafe DRF requests. Host-only HttpOnly SameSite=Lax cookies use a documented non-Secure **local HTTP exception** only with `MINHAAI_ENV=local`; other modes require HTTPS origins, Secure `__Host-` cookies and HTTPS redirects. This scaffold is not an approved production ingress. The custom Next server reads only ingress settings from the private root `.env` or its process environment; backend credentials are not exported into Next's environment. Its server-only `API_INTERNAL_ORIGIN` defaults to `http://127.0.0.1:8000`. Export that process variable explicitly when changing the rewrite target, then rebuild because rewrites are fixed at build time. No provider/storage secret belongs in Next or `NEXT_PUBLIC_*` variables.
+
+Next records the actual socket peer, ignores browser forwarding assertions, and
+signs the resulting address. Django accepts a fresh proof only from explicit
+`MINHAAI_TRUSTED_INGRESS_CIDRS` peers (loopback by default locally; none in other
+modes). If an upstream reverse proxy is used, configure its exact scoped peers in
+`MINHAAI_TRUSTED_UPSTREAM_CIDRS` and make that ingress overwrite client forwarding
+metadata. The chain is validated from its trusted end. Never use a catch-all CIDR.
+Start the web application through its npm scripts so this boundary is active.
+See [ADR0018](docs/adr/0018-review-remediation.md) and the
+[remediation report](tasks/phase-reports/13-review-remediation.md).
 
 Errors use safe `application/problem+json` with server-generated correlation IDs. API logs contain only event, status and correlation ID, without URL/query, request body, cookies or exception contents. API responses are no-store. These logs are not the future append-only domain audit ledger. Next telemetry is disabled in all provided run scripts; no tracking/font service is used. New DRF endpoints deny access by default.
 

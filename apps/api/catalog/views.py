@@ -240,7 +240,7 @@ class PublicView(APIView):
         now = timezone.now()
         with transaction.atomic():
             bucket, _ = RateBucket.objects.get_or_create(
-                key=digest("public_catalog:" + request.META.get("REMOTE_ADDR", "unknown"))
+                key=digest("public_catalog:" + request.client_address)
             )
             bucket = RateBucket.objects.select_for_update().get(pk=bucket.pk)
             if now >= bucket.window_started + timedelta(minutes=15):

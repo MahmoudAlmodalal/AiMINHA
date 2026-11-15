@@ -59,6 +59,13 @@ def business_day(now: datetime) -> date:
     return now.astimezone(ZoneInfo(BUSINESS_TZ)).date()
 
 
+def logical_usage(day: date) -> int:
+    """Read under the policy-head lock shared by every logical admission."""
+    credit = GlobalDay.objects.filter(day=day).values_list("admitted_operations", flat=True).first()
+    support = GlobalAiDay.objects.filter(day=day).values_list("operations", flat=True).first()
+    return (credit or 0) + (support or 0)
+
+
 def payload_hash(value: dict[str, Any]) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
@@ -195,7 +202,7 @@ def reserve(owner_id: Any, service: str, key: str, input_id: Any) -> Operation:
     if student_day.spent + student_day.reserved + price > policy.daily_spend_cap:
         raise IdentityError("DAILY_SPEND_CAP", 429, "Daily spending cap reached")
     # One global AI allowance: credit-backed and non-credit AI admissions share it.
-    if global_day.admitted_operations + global_ai_day.operations >= policy.global_ai_cap:
+    if logical_usage(day) >= policy.global_ai_cap:
         raise IdentityError("GLOBAL_AI_CAP", 429, "Daily AI operation limit reached")
     op = Operation.objects.create(
         owner=user,
@@ -433,10 +440,9 @@ def read_wallet(actor: Account, proof: IdentitySession, correlation: Any = None)
     wallet = Wallet.objects.filter(owner=user).first()
     grant = LedgerEntry.objects.filter(owner=user, kind="SIGNUP_GRANT").first()
     student = StudentDay.objects.filter(owner=user, day=day).first()
-    global_day = GlobalDay.objects.filter(day=day).first()
     posted, reserved = (wallet.posted_balance, wallet.reserved_balance) if wallet else (0, 0)
     spent, day_reserved = (student.spent, student.reserved) if student else (0, 0)
-    admitted = global_day.admitted_operations if global_day else 0
+    admitted = logical_usage(day)
     audit(user, "credit_wallet_read", correlation=correlation)
     return {
         "posted_balance": posted,

@@ -33,7 +33,7 @@ def main() -> None:
         )
     private_values = {
         value
-        for key in ("DJANGO_SECRET_KEY", "POSTGRES_PASSWORD")
+        for key in ("DJANGO_SECRET_KEY", "POSTGRES_PASSWORD", "MINHAAI_INGRESS_SECRET")
         for value in (local_values.get(key, ""), os.environ.get(key, ""))
         if len(value) >= 16 and not value.startswith("replace-with-")
     }

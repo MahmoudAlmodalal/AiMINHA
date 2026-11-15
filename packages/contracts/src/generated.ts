@@ -2891,6 +2891,11 @@ export interface components {
             target_business_minutes: number;
             /** Format: date-time */
             computed_due_at: string;
+            /** Format: uuid */
+            calendar_policy_id: string | null;
+            /** Format: date-time */
+            warning_due_at: string | null;
+            elapsed_business_minutes: number | null;
             warning: boolean;
             breached: boolean;
             state: components["schemas"]["SlaCycleStateEnum"];
@@ -3111,6 +3116,10 @@ export interface components {
             closed_at: string | null;
             /** Format: date-time */
             reopen_until: string | null;
+            objection_available: boolean;
+            /** Format: date-time */
+            objection_until: string | null;
+            reopen_available: boolean;
             /** Format: date-time */
             rating_window_until: string | null;
             rating: number | null;
@@ -7691,7 +7700,10 @@ export interface operations {
     };
     listOwnedDocuments: {
         parameters: {
-            query?: never;
+            query?: {
+                cursor?: string;
+                page_size?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -8818,7 +8830,10 @@ export interface operations {
     };
     listOwnFileMetadata: {
         parameters: {
-            query?: never;
+            query?: {
+                cursor?: string;
+                page_size?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;

@@ -9,7 +9,7 @@ target is added exactly; only the value shown to a person is rounded to minutes.
 """
 
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAX_SEARCH_DAYS = 4000
@@ -38,17 +38,18 @@ class WorkingCalendar:
         """Absolute working window of a local day, or None when the day is closed."""
         if day.weekday() not in self.working_weekdays or day in self.holidays:
             return None
-        zone = self.zone
-        opens = datetime.combine(day, self.opens_local, tzinfo=zone)
-        closes = datetime.combine(day, self.closes_local, tzinfo=zone)
-        if closes <= opens:
+        if self.closes_local <= self.opens_local:
             raise CalendarError("A working day must close after it opens")
-        return opens, closes
+        zone = self.zone
+        opens = datetime.combine(day, self.opens_local, tzinfo=zone).astimezone(UTC)
+        closes = datetime.combine(day, self.closes_local, tzinfo=zone).astimezone(UTC)
+        # A gap may resolve the opening past closing; that day has no staffed interval.
+        return (opens, closes) if closes > opens else None
 
     def is_working(self, instant: datetime) -> bool:
         local = instant.astimezone(self.zone)
         window = self.window(local.date())
-        return bool(window and window[0] <= local < window[1])
+        return bool(window and window[0] <= instant.astimezone(UTC) < window[1])
 
 
 def parse_clock(value: str) -> time:
@@ -87,30 +88,34 @@ def business_seconds(calendar: WorkingCalendar, start: datetime, end: datetime) 
     """Working seconds inside [start, end); closed time contributes nothing."""
     if start.tzinfo is None or end.tzinfo is None:
         raise CalendarError("Business clocks require aware timestamps")
+    start, end = start.astimezone(UTC), end.astimezone(UTC)
     if end <= start:
         return 0
     zone = calendar.zone
     day = start.astimezone(zone).date()
     last = end.astimezone(zone).date()
-    total = 0
+    total = timedelta()
     while day <= last:
         window = calendar.window(day)
         if window is not None:
             lower, upper = max(start, window[0]), min(end, window[1])
             if upper > lower:
-                total += int((upper - lower).total_seconds())
+                total += upper - lower
         day += timedelta(days=1)
-    return total
+    return int(total.total_seconds())
 
 
-def add_business_seconds(calendar: WorkingCalendar, start: datetime, seconds: int) -> datetime:
+def add_business_seconds(
+    calendar: WorkingCalendar, start: datetime, seconds: int | float
+) -> datetime:
     """The instant reached after `seconds` of working time, or the start itself."""
     if start.tzinfo is None:
         raise CalendarError("Business clocks require aware timestamps")
+    start = start.astimezone(UTC)
     if seconds <= 0:
         return start
     zone = calendar.zone
-    remaining = seconds
+    remaining = timedelta(seconds=seconds)
     day = start.astimezone(zone).date()
     cursor = start
     for _ in range(MAX_SEARCH_DAYS):
@@ -118,12 +123,12 @@ def add_business_seconds(calendar: WorkingCalendar, start: datetime, seconds: in
         if window is not None:
             begin = max(cursor, window[0])
             if window[1] > begin:
-                available = int((window[1] - begin).total_seconds())
+                available = window[1] - begin
                 if available >= remaining:
-                    return begin + timedelta(seconds=remaining)
+                    return begin + remaining
                 remaining -= available
         day += timedelta(days=1)
-        cursor = datetime.combine(day, time(0, 0), tzinfo=zone)
+        cursor = datetime.combine(day, time(0, 0), tzinfo=zone).astimezone(UTC)
     raise CalendarError("The requested working time is outside the supported horizon")
 
 

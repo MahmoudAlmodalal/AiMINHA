@@ -748,17 +748,16 @@ def test_the_worker_closes_a_resolved_ticket_after_the_quiet_period():
 def test_the_worker_records_an_sla_breach():
     client, _ = student()
     ticket = create_ticket(client, request_human=True)
-    Ticket.objects.filter(pk=ticket["id"]).update(
-        human_requested_at=timezone.now() - timedelta(days=10),
-        sla_due_at=timezone.now() - timedelta(days=1),
-    )
-    result = services.sweep()
+    due = Ticket.objects.get(pk=ticket["id"]).sla_due_at
+    with patch("support.services.timezone.now", return_value=due + timedelta(seconds=1)):
+        result = services.sweep()
     assert result["breaches"] == 1
     row = Ticket.objects.get(pk=ticket["id"])
     assert row.sla_breached_at is not None
     kinds = [event.kind for event in TicketEvent.objects.filter(ticket=row)]
     assert "SLA_BREACH" in kinds
-    assert services.sweep()["breaches"] == 0
+    with patch("support.services.timezone.now", return_value=due + timedelta(seconds=2)):
+        assert services.sweep()["breaches"] == 0
 
 
 def test_aggregate_metrics_report_the_support_measurements():

@@ -137,8 +137,6 @@ def sign_in(request: Any, data: dict[str, Any]) -> dict[str, Any]:
     user = Account.objects.select_for_update().filter(email__iexact=data["email"].strip()).first()
     if user is None:
         check_password(data["password"], make_password(None))
-        # Perform the normal password hasher work too for an unknown identity.
-        make_password(data["password"])
         raise IdentityError("INVALID_CREDENTIALS", 401, "Sign in failed")
     if (
         not user.check_password(data["password"])

@@ -1,6 +1,6 @@
 """Business-hours arithmetic: weekends, holidays, working windows and DST."""
 
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -8,7 +8,9 @@ from support.calendar import (
     CalendarError,
     WorkingCalendar,
     add_business_minutes,
+    add_business_seconds,
     business_minutes,
+    business_seconds,
     calendar_from_policy,
 )
 
@@ -74,7 +76,7 @@ def test_spring_forward_keeps_the_local_window_and_shifts_the_utc_instant():
     assert due.astimezone(HEBRON).date() == date(2026, 3, 29)
     assert due.astimezone(HEBRON).hour == 12
     # Sunday 2026-03-29 already runs on UTC+03:00.
-    assert due.utcoffset() == timedelta(hours=3)
+    assert due.astimezone(HEBRON).utcoffset() == timedelta(hours=3)
     assert due.astimezone(ZoneInfo("UTC")).hour == 9
 
 
@@ -84,7 +86,7 @@ def test_autumn_back_keeps_the_local_window_and_shifts_the_utc_instant():
     assert due.astimezone(HEBRON).date() == date(2026, 10, 25)
     assert due.astimezone(HEBRON).hour == 12
     # Sunday 2026-10-25 already runs on UTC+02:00.
-    assert due.utcoffset() == timedelta(hours=2)
+    assert due.astimezone(HEBRON).utcoffset() == timedelta(hours=2)
     assert due.astimezone(ZoneInfo("UTC")).hour == 10
 
 
@@ -93,7 +95,7 @@ def test_the_same_local_deadline_maps_to_different_instants_across_transitions()
     autumn = add_business_minutes(calendar(), local(2026, 10, 22, 16, 0), 240)
     assert spring.astimezone(HEBRON).hour == autumn.astimezone(HEBRON).hour == 12
     assert spring != autumn
-    assert spring.utcoffset() != autumn.utcoffset()
+    assert spring.astimezone(HEBRON).utcoffset() != autumn.astimezone(HEBRON).utcoffset()
 
 
 def test_the_working_day_length_is_stable_across_a_transition():
@@ -142,3 +144,36 @@ def test_a_policy_projection_builds_the_same_calendar():
     built = calendar_from_policy(Policy())
     assert built.working_weekdays == tuple(sorted(WEEKDAYS))
     assert business_minutes(built, local(2026, 10, 19, 9, 0), local(2026, 10, 22, 9, 0)) == 960
+
+
+@pytest.mark.parametrize(
+    "start,end,expected",
+    [
+        (local(2026, 3, 28, 0, 0), local(2026, 3, 30, 0, 0), 47 * 3600 - 120),
+        (local(2026, 10, 24, 0, 0), local(2026, 10, 26, 0, 0), 49 * 3600 - 120),
+    ],
+)
+def test_transition_windows_are_absolute_and_representation_invariant(start, end, expected):
+    staffed = WorkingCalendar("Asia/Hebron", tuple(range(7)), time(0), time(23, 59), frozenset())
+    assert business_seconds(staffed, start, end) == expected
+    assert business_seconds(staffed, start.astimezone(UTC), end.astimezone(UTC)) == expected
+    for seconds in (1, 3600, 24 * 3600, expected):
+        due = add_business_seconds(staffed, start, seconds)
+        assert due == add_business_seconds(staffed, start.astimezone(UTC), seconds)
+        assert business_seconds(staffed, start, due) == seconds
+
+
+def test_fractional_second_at_closing_is_carried_to_the_next_window():
+    start = local(2026, 10, 19, 16, 59, 59, 750000)
+    due = add_business_seconds(calendar(), start, 1)
+    assert due == local(2026, 10, 20, 9, 0, 0, 750000)
+    assert business_seconds(calendar(), start, due) == 1
+
+
+def test_a_window_consumed_by_a_dst_gap_is_closed_and_addition_continues():
+    staffed = WorkingCalendar("Asia/Hebron", tuple(range(7)), time(2, 30), time(3), frozenset())
+    start = local(2026, 3, 28, 0, 0)
+    assert staffed.window(start.date()) is None
+    due = add_business_minutes(staffed, start, 10)
+    assert due == local(2026, 3, 29, 2, 40)
+    assert business_minutes(staffed, start, due) == 10

@@ -1265,7 +1265,7 @@ def test_a_transition_window_keeps_the_elapsed_duration_exact():
     end = datetime(2026, 3, 30, 0, 0, tzinfo=HEBRON)
     elapsed = workcal.business_seconds(calendar, start, end)
     # Two working days, each open until 23:59, across the spring-forward night.
-    assert elapsed == 172800 - 120
+    assert elapsed == 172800 - 120 - 3600
 
 
 # --- 14: a policy applies from its effective date ---------------------------

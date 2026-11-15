@@ -10,6 +10,8 @@ from django.core.exceptions import DisallowedHost
 from django.http import HttpRequest, HttpResponse
 from django.middleware.csrf import CsrfViewMiddleware
 
+from core.ingress import client_address
+
 logger = logging.getLogger("minhaai.http")
 
 
@@ -34,10 +36,15 @@ class RequestMetadataMiddleware:
         request.correlation_id = str(uuid4())
         try:
             request.get_host()  # Validate hosts even when the view doesn't use the host.
+            request.client_address = client_address(request)
         except DisallowedHost:
             from core.errors import problem
 
             response = problem(request, 400, "INVALID_REQUEST", "Invalid request")
+        except ValueError:
+            from core.errors import problem
+
+            response = problem(request, 400, "INVALID_INGRESS_PROOF", "Invalid request metadata")
         else:
             response = self.get_response(request)
         response["X-Correlation-ID"] = request.correlation_id

@@ -2,6 +2,7 @@ from typing import Any
 from uuid import UUID
 
 from core.errors import ProblemSerializer
+from core.pagination import CursorQuerySerializer
 from django.db import transaction
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from identity.security import IdentityError, VerifiedAdult
@@ -53,19 +54,19 @@ class CapabilitiesView(StudentView):
 
 class DocumentsView(StudentView):
     @extend_schema(
-        operation_id="listOwnedDocuments", responses={200: dto.DocumentPageSerializer, **ERRORS}
+        operation_id="listOwnedDocuments",
+        parameters=[CursorQuerySerializer],
+        responses={200: dto.DocumentPageSerializer, **ERRORS},
     )
     def get(self, request: Any) -> Response:
-        if request.query_params:
-            raise IdentityError(
-                "INVALID_REQUEST", 400, "Document ownership comes from your session"
-            )
-        items = services.list_documents(request.user, request.auth, request.correlation_id)
+        items, next_cursor = services.list_documents(
+            request.user, request.auth, request.correlation_id, request.query_params
+        )
         return Response(
             dto.DocumentPageSerializer(
                 {
                     "items": [services.document_data(row) for row in items],
-                    "next_cursor": None,
+                    "next_cursor": next_cursor,
                 }
             ).data
         )
