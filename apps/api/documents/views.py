@@ -2,6 +2,7 @@ from typing import Any
 from uuid import UUID
 
 from core.errors import ProblemSerializer
+from core.pagination import CursorQuerySerializer
 from django.db import transaction
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from identity.security import IdentityError, VerifiedAdult
@@ -53,29 +54,13 @@ class CapabilitiesView(StudentView):
 
 class DocumentsView(StudentView):
     @extend_schema(
-        operation_id="listOwnedDocuments", responses={200: dto.DocumentPageSerializer, **ERRORS}
+        operation_id="listOwnedDocuments",
+        parameters=[CursorQuerySerializer],
+        responses={200: dto.DocumentPageSerializer, **ERRORS},
     )
     def get(self, request: Any) -> Response:
-        if set(request.query_params) - {"cursor", "page_size"}:
-            raise IdentityError("INVALID_REQUEST", 400, "Invalid query parameters")
-        if any(len(values) != 1 for _, values in request.query_params.lists()):
-            raise IdentityError("INVALID_REQUEST", 400, "Invalid query parameters")
-        page_size = 100
-        if "page_size" in request.query_params:
-            try:
-                page_size = int(request.query_params["page_size"])
-            except (ValueError, TypeError) as exc:
-                raise IdentityError("INVALID_REQUEST", 400, "Invalid page size") from exc
-            if page_size < 1 or page_size > 100:
-                raise IdentityError("INVALID_REQUEST", 400, "Invalid page size")
-        cursor = None
-        if "cursor" in request.query_params:
-            try:
-                cursor = UUID(request.query_params["cursor"])
-            except (ValueError, TypeError, AttributeError) as exc:
-                raise IdentityError("INVALID_REQUEST", 400, "Invalid cursor") from exc
         items, next_cursor = services.list_documents(
-            request.user, request.auth, request.correlation_id, cursor=cursor, page_size=page_size
+            request.user, request.auth, request.correlation_id, request.query_params
         )
         return Response(
             dto.DocumentPageSerializer(

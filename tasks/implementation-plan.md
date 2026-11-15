@@ -1,6 +1,6 @@
 # MinhaAI implementation roadmap — phase gates
 
-**Status legend**: TODO / IN PROGRESS / PASS / BLOCKED. PASS means the named phase gate passed for its reported checks; design passes in 00–04 do not imply runtime, external approval or launch readiness. Phase05 bootstrap and Phase06 identity/privacy local gates passed; hosted CI and external integrations remain separate evidence. Phase07 catalog local gate passed; Phase08 rule-first local gate and measurement plan passed; Phase09 synthetic accounting local gate passed; Phase10 local mock/egress-denial gate passed; Phase11 local actual-scanner/manual-documents/synthetic-accounting gate passed; Phase12 local application-history/frozen-evidence/confirmed-deadline-inbox gate passed. Phase13 local support-ticket/SLA/AI-triage gate passed, and all reviewed GitHub issues (#22–#35) covering identity ingress, deletion refresh, file/document pagination discovery, shared AI allowances, and support SLA exactness have been implemented and verified (see [report13-issues-resolution](phase-reports/13-issues-resolution.md)). Phases14–17 and unrelated product backlog items remain TODO.
+**Status legend**: TODO / IN PROGRESS / PASS / BLOCKED. PASS means the named phase gate passed for its reported checks; design passes in 00–04 do not imply runtime, external approval or launch readiness. Phase05 bootstrap and Phase06 identity/privacy local gates passed; hosted CI and external integrations remain separate evidence. Phase07 catalog local gate passed; Phase08 rule-first local gate and measurement plan passed; Phase09 synthetic accounting local gate passed; Phase10 local mock/egress-denial gate passed; Phase11 local actual-scanner/manual-documents/synthetic-accounting gate passed; Phase12 local application-history/frozen-evidence/confirmed-deadline-inbox gate passed. Phase13 local support-ticket/SLA/AI-triage gate passed. Phases14–17 and unrelated product backlog items remain TODO.
 
 | ID | Phase / prompt | Prerequisite | Minimum deliverable | Acceptance gate | Status |
 |---|---|---|---|---|---|
@@ -240,12 +240,8 @@ human response is measured on an administrator working calendar (default
 Sun–Thu 09:00–17:00 Asia/Hebron with holidays, 4/8/24/48 business-hour targets);
 the clock starts on the human request or handoff, ends on the first substantive
 human reply, is never satisfied by an automated answer and is not distorted by
-waiting for the student (transition to AWAITING_STUDENT and return to AWAITING_ADMIN
-on student reply preserves the recorded first human response metric). Resolution
-is not closure: student confirmation accepts the answer without immediate closure;
-closure occurs only when the seven-day quiet period expires without student objection
-via worker sweep; fourteen-day reopening and one rating editable for seven days are
-implemented, with expired ratings staying locked after reopening.
+waiting for the student. Resolution, seven-day quiet-period closure, fourteen-day
+reopening and one rating editable for seven days are implemented.
 
 Ticket attachments are explicit, revocable shares of a student-owned asset,
 readable only by the currently assigned agent with an audit trail; the private
@@ -261,34 +257,38 @@ two consecutive failures, financial/security topics or critical deadline. The
 experiment is bounded to five free AI messages per student per day inside the
 shared global AI budget, and no AI path can move a credit balance.
 
-Local PostgreSQL verification passed 129 support tests in the standard gate command
-(`.venv/bin/pytest -q --show-capture=no tests/api/test_support_review.py tests/api/test_support_sla.py tests/api/test_support.py`),
-comprising 76 review regression cases in `test_support_review.py`, 36 cases in
-`test_support.py`, and 17 cases in `test_support_sla.py`. Stated coverage reflects
-what the suite executes, specifically including: expired rating after a reopen,
-late replies between worker ticks, concurrent lifecycle operations, mixed-topic
-handoff, MFA expiry, quota and idempotency under concurrency, and the initial-rating
-journey. Lint (`ruff check`/`ruff format --check`), typecheck (`mypy`), Django
-system check (`check --fail-level WARNING`), `makemigrations --check --dry-run`,
-and `git diff --check` passed. The full backend test suite, npm gates, and smoke
-scripts are run once per wave by the parent harness and were not run in this ticket.
-Real ClamAV was unavailable (actual-scanner cases skipped). The deterministic local
-triage is an engineering choice forced by the current provider-approval state and is
-not a model capability. Provider-backed triage, staffing evidence behind the
-experimental targets, a production scheduler, DB-role/RLS/load evidence, legal
-erasure/retention review for support data, the Phase15 administrator console and
-release signoff remain external gates. See [report13](phase-reports/13.md),
-[scope](../docs/specs/phase-13-support-sla.md) and
-[ADR0017](../docs/adr/0017-support-sla-and-ai-triage.md). Only Phase13's
-current outcome changes; earlier phases and Phases14–17 are preserved. No commit,
-push, deployment, paid resource or real provider call was performed; the working
-tree holds this bounded Phase13 change only and the branch remains at the Phase12
-baseline.
+Local PostgreSQL verification passed 800 backend tests (82 new support cases
+plus the landed review-fix regressions) with five pre-existing actual-scanner skips
+because ClamAV is unavailable here, plus eight client tests. The backend gates ran
+on an isolated synthetic database because a concurrent review-fix wave used the
+default one; two earlier full-suite runs failed only on that shared-database
+interference and are recorded as such in the report. Static/type/contracts/
+migration/secret checks, the production build, the base and identity HTTP smokes and
+a new real-HTTP support smoke passed. The deterministic local triage is an engineering choice forced by
+the current provider-approval state and is not a model capability. Provider-backed
+triage, staffing evidence behind the experimental targets, a production scheduler,
+DB-role/RLS/load evidence, legal erasure/retention review for support data, the
+Phase15 administrator console and release signoff remain external gates. See
+[report13](phase-reports/13.md), [scope](../docs/specs/phase-13-support-sla.md)
+and [ADR0017](../docs/adr/0017-support-sla-and-ai-triage.md). Only Phase13's
+current outcome changes; earlier phases and Phases14–17 are preserved. The branch
+carries the Phase13 implementation and the landed review-fix commits; no push,
+deployment, paid resource or real provider call was performed.
 
+## Reviewed remediation — 2026-10-21
 
-## Issues #22–#35 execution state — 2026-11-01
+The owner approved the cross-project corrective [specification](../docs/specs/review-remediation.md)
+and publication as [issue #22](https://github.com/MahmoudAlmodalal/AiMINHA/issues/22).
+The fixes cover existing identity, collection discovery, document intents, shared
+AI budgets, support lifecycle and SLA evidence/history/calendar processing.
+Concurrent frontend and overlapping Phase13 work is preserved. Phases14–17 remain
+outside this authorization. See [ADR0018](../docs/adr/0018-review-remediation.md)
+and the [remediation report](phase-reports/13-review-remediation.md) for exact
+verification, scanner skips and remaining external gates. No commit, push, merge
+or deployment is authorized by this corrective scope.
 
-**PASS — LOCAL_ISSUES_RESOLUTION_GATE.** Reviewed identity ingress, constant-work failed sign-in, deletion review renewal, file/document cursor pagination, copy/retry idempotency, shared AI budget dispatch alignment, support quiet periods/objections, substantive first-human SLA metrics, exact Asia/Hebron DST working hours, and attachment display names are implemented and verified across 190 backend unit tests and 13 frontend client tests.
-
-**Status: BLOCKED — EXTERNAL_GATES.** In accordance with `AGENTS.md`, full release cannot be claimed without external compliance gates: production hosting terms, live AI provider legal sign-offs, production database deployment/RLS, external malware scanner verification, and product owner release approval. See [report13-issues-resolution](phase-reports/13-issues-resolution.md).
-
+Local validation passed: 842 backend tests with five existing scanner skips,
+14 client tests and seven automated browser/ingress checks; normal static,
+contract, migration and production-build gates passed. The migration was applied
+to the local development database. Existing unknown historical bindings remain
+explicitly unknown; actual scanner and external release approvals stay gated.

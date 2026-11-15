@@ -10,7 +10,6 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from credits import services as credits
-from credits.models import GlobalDay
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Q
@@ -289,8 +288,7 @@ def _current_global_stop(op: Any) -> None:
     # disables new dispatch without re-counting it or changing its price.
     cap = credits.head_lock().policy.global_ai_cap
     day = credits.business_day(timezone.now())
-    bucket = GlobalDay.objects.filter(day=day).first()
-    usage = bucket.admitted_operations if bucket else 0
+    usage = credits.logical_usage(day)
     if cap == 0 or usage > cap or (op.captured_day != day and usage >= cap):
         raise IdentityError("GLOBAL_AI_STOP", 503, "AI operation capacity is exhausted")
 

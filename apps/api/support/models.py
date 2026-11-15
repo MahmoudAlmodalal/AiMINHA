@@ -215,6 +215,8 @@ class SlaCycle(models.Model):
     responded_at = models.DateTimeField(null=True)
     target_minutes = models.PositiveIntegerField()
     due_at = models.DateTimeField()
+    calendar_policy = models.ForeignKey(SupportCalendar, null=True, on_delete=models.PROTECT)
+    warning_due_at = models.DateTimeField(null=True)
     warning_at = models.DateTimeField(null=True)
     breached_at = models.DateTimeField(null=True)
     state = models.CharField(
@@ -225,6 +227,10 @@ class SlaCycle(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["ticket", "cycle_no"], name="support_sla_cycle_once")
+        ]
+        indexes = [
+            models.Index(fields=["responded_at", "warning_due_at"], name="support_cycle_warning"),
+            models.Index(fields=["responded_at", "due_at"], name="support_cycle_due"),
         ]
 
 

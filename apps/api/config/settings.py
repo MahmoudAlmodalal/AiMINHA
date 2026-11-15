@@ -1,6 +1,7 @@
 """Bootstrap only: no auth models, student APIs or external integrations."""
 
 import os
+from ipaddress import ip_network
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
@@ -22,6 +23,25 @@ if len(SECRET_KEY) < 50:
     raise ImproperlyConfigured("DJANGO_SECRET_KEY must have at least 50 characters.")
 
 LOCAL = os.environ.get("MINHAAI_ENV") == "local"
+INGRESS_SHARED_SECRET = os.environ.get("MINHAAI_INGRESS_SECRET", "")
+if INGRESS_SHARED_SECRET and (
+    len(INGRESS_SHARED_SECRET) < 32 or INGRESS_SHARED_SECRET.startswith("replace-with-")
+):
+    raise ImproperlyConfigured(
+        "MINHAAI_INGRESS_SECRET requires a generated secret of 32+ characters."
+    )
+try:
+    TRUSTED_INGRESS_CIDRS = [
+        ip_network(value.strip())
+        for value in os.environ.get(
+            "MINHAAI_TRUSTED_INGRESS_CIDRS", "127.0.0.1/32,::1/128" if LOCAL else ""
+        ).split(",")
+        if value.strip()
+    ]
+    if any(network.prefixlen == 0 for network in TRUSTED_INGRESS_CIDRS):
+        raise ValueError("An ingress peer must be explicitly scoped")
+except ValueError as exc:
+    raise ImproperlyConfigured("Configure explicit MINHAAI_TRUSTED_INGRESS_CIDRS.") from exc
 DEBUG = False
 ALLOWED_HOSTS = required("DJANGO_ALLOWED_HOSTS").split(",")
 CSRF_TRUSTED_ORIGINS = required("DJANGO_CSRF_TRUSTED_ORIGINS").split(",")

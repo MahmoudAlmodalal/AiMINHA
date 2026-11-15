@@ -6778,6 +6778,26 @@
     "/api/v1/documents": {
       "get": {
         "operationId": "listOwnedDocuments",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 100
+            }
+          }
+        ],
         "tags": [
           "documents"
         ],
@@ -8502,6 +8522,26 @@
     "/api/v1/files": {
       "get": {
         "operationId": "listOwnFileMetadata",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 100
+            }
+          }
+        ],
         "tags": [
           "files"
         ],
@@ -19015,6 +19055,27 @@
             "type": "string",
             "format": "date-time"
           },
+          "calendar_policy_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "warning_due_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "elapsed_business_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
           "warning": {
             "type": "boolean"
           },
@@ -19027,13 +19088,16 @@
         },
         "required": [
           "breached",
+          "calendar_policy_id",
           "computed_due_at",
           "cycle_no",
+          "elapsed_business_minutes",
           "responded_at",
           "started_at",
           "state",
           "target_business_minutes",
-          "warning"
+          "warning",
+          "warning_due_at"
         ],
         "additionalProperties": false
       },
@@ -19660,6 +19724,19 @@
             ],
             "format": "date-time"
           },
+          "objection_available": {
+            "type": "boolean"
+          },
+          "objection_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "reopen_available": {
+            "type": "boolean"
+          },
           "rating_window_until": {
             "type": [
               "string",
@@ -19692,11 +19769,14 @@
           "created_at",
           "head_sequence",
           "id",
+          "objection_available",
+          "objection_until",
           "priority",
           "rating",
           "rating_available",
           "rating_editable",
           "rating_window_until",
+          "reopen_available",
           "reopen_until",
           "resolved_at",
           "row_version",

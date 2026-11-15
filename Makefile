@@ -54,6 +54,9 @@ unit:
 	$(VENV)/pytest -m 'not django_db'
 	npm test
 
+test-browser:
+	npm run test:browser
+
 contracts:
 	$(VENV)/python scripts/contracts.py
 

@@ -5,6 +5,8 @@ only a ticket currently assigned to them, and only the attachments explicitly sh
 it. Nothing here grants access to the private file library.
 """
 
+import re
+import unicodedata
 from datetime import timedelta
 from typing import Any
 
@@ -49,24 +51,17 @@ OPEN_STATES = ("NEW", "AI_HANDLING", "AWAITING_ADMIN", "AWAITING_STUDENT")
 # An administrator note that only acknowledges receipt is not the substantive human
 # reply that satisfies the measured obligation. The rule is server-side so an agent
 # cannot declare a one-word note substantive.
-ACKNOWLEDGEMENT_PHRASES = (
-    "we will look into",
-    "we are looking into",
-    "we'll look into",
-    "we will review",
-    "we are reviewing",
-    "we'll review",
-    "we will get back to you",
-    "we'll get back to you",
-    "thank you for contacting",
-    "received your request",
-    "received your ticket",
-    "we have received your",
-    "we received your",
-    "سنراجع",
-    "سنتابع",
-    "تم استلام طلبك",
-    "شكرا لتواصلك",
+ACKNOWLEDGEMENT_CLAUSE = re.compile(
+    r"(?:thanks|thank you)(?: for contacting(?: us| support)?)?"
+    r"|(?:noted|acknowledged)"
+    r"|(?:we have )?received(?: your (?:request|message|issue))?"
+    r"|we (?:will look into|are looking into|will review|are reviewing)"
+    r"(?: your (?:issue|request|message|problem)| it| this)?"
+    r"|(?:we will )?(?:get back to you|reply shortly|respond shortly)"
+    r"|شكرا(?: لك| لتواصلك(?: معنا)?)?"
+    r"|(?:تم )?استلام (?:طلبك|رسالتك)"
+    r"|(?:سنراجع|سنتابع)(?: طلبك| رسالتك| المشكلة)?"
+    r"|تم الاطلاع"
 )
 # A student reporting that the advice did not help counts as a failed answer.
 NOT_HELPFUL_PHRASES = (
@@ -142,7 +137,11 @@ def head_policy() -> SupportCalendar:
 def policy_at(now: Any) -> SupportCalendar:
     """The calendar policy in force at an instant; a future policy waits for its date."""
     now = now or timezone.now()
-    policy = SupportCalendar.objects.filter(effective_at__lte=now).order_by("-version").first()
+    policy = (
+        SupportCalendar.objects.filter(effective_at__lte=now)
+        .order_by("-effective_at", "-version")
+        .first()
+    )
     if policy is None:
         policy = SupportCalendar.objects.order_by("version").first()
     if policy is None:
@@ -277,13 +276,14 @@ def _message(
     )
 
 
-def _cycle(ticket: Ticket, *, lock: bool = False) -> SlaCycle | None:
+def _cycle(ticket: Ticket) -> SlaCycle | None:
     if ticket.sla_cycle_no < 1:
         return None
-    query = SlaCycle.objects.filter(ticket=ticket, cycle_no=ticket.sla_cycle_no)
-    if lock:
-        query = query.select_for_update()
-    return query.first()
+    return (
+        SlaCycle.objects.select_for_update()
+        .filter(ticket=ticket, cycle_no=ticket.sla_cycle_no)
+        .first()
+    )
 
 
 def _start_clock(ticket: Ticket, policy: SupportCalendar, now: Any) -> None:
@@ -306,46 +306,36 @@ def _start_clock(ticket: Ticket, policy: SupportCalendar, now: Any) -> None:
         started_at=moment,
         target_minutes=target,
         due_at=ticket.sla_due_at,
+        calendar_policy=policy,
+        warning_due_at=workcal.add_business_seconds(
+            calendar, moment, target * 60 * policy.warning_percent / 100
+        ),
     )
 
 
-def _finish_clock(ticket: Ticket, now: Any) -> None:
+def _finish_clock(ticket: Ticket, now: Any) -> bool:
     """Close the measured cycle with the first substantive human reply."""
     if ticket.first_human_response_at is not None:
-        return
+        return False
     moment = now or timezone.now()
     ticket.first_human_response_at = moment
-    cycle = _cycle(ticket, lock=True)
+    cycle = _cycle(ticket)
     if cycle is not None:
         cycle.responded_at = moment
         cycle.state = "COMPLETED"
-        update_fields = ["responded_at", "state"]
-        due = ticket.sla_due_at or cycle.due_at
-        # A reply after the deadline is a breach the moment it is posted, even when the
-        # bounded worker has not run since.
-        if due is not None and moment > due:
-            if ticket.sla_breached_at is None:
-                ticket.sla_breached_at = moment
-                cycle.breached_at = moment
-                update_fields.append("breached_at")
-                _event(
-                    ticket,
-                    "SLA_BREACH",
-                    to_state=ticket.state,
-                    reason="FIRST_HUMAN_RESPONSE_OVERDUE",
-                    now=moment,
-                )
-                audit(None, "support_sla_breach", resource=ticket.pk, reason="LATE_FIRST_RESPONSE")
-            elif cycle.breached_at is None:
-                cycle.breached_at = ticket.sla_breached_at
-                update_fields.append("breached_at")
-        cycle.save(update_fields=update_fields)
-    elif (
+        cycle.save(update_fields=["responded_at", "state"])
+    # A reply after the deadline is a breach the moment it is posted, even when the
+    # bounded worker has not run since.
+    if (
         ticket.sla_due_at is not None
         and moment > ticket.sla_due_at
         and ticket.sla_breached_at is None
+        and (cycle is None or cycle.breached_at is None)
     ):
         ticket.sla_breached_at = moment
+        if cycle is not None:
+            cycle.breached_at = moment
+            cycle.save(update_fields=["breached_at"])
         _event(
             ticket,
             "SLA_BREACH",
@@ -354,6 +344,7 @@ def _finish_clock(ticket: Ticket, now: Any) -> None:
             now=moment,
         )
         audit(None, "support_sla_breach", resource=ticket.pk, reason="LATE_FIRST_RESPONSE")
+    return True
 
 
 def _set_state(
@@ -374,8 +365,17 @@ def _set_state(
 
 
 def is_acknowledgement(body: str) -> bool:
-    normalized = " ".join(str(body).lower().split())
-    return any(phrase in normalized for phrase in ACKNOWLEDGEMENT_PHRASES)
+    normalized = unicodedata.normalize("NFKD", str(body).casefold())
+    normalized = "".join(c for c in normalized if unicodedata.category(c) != "Mn" and c != "ـ")
+    remaining = " ".join(re.sub(r"[^\w\s]", " ", normalized).split())
+    # Consume complete receipt clauses; any remaining advice makes the answer substantive.
+    while remaining:
+        match = ACKNOWLEDGEMENT_CLAUSE.match(remaining)
+        if match is None or (match.end() < len(remaining) and remaining[match.end()] != " "):
+            return False
+        remaining = remaining[match.end() :].strip()
+        remaining = re.sub(r"^(?:and |و\s*)", "", remaining).strip()
+    return True
 
 
 def reports_no_help(body: str) -> bool:
@@ -587,6 +587,15 @@ def post_message(
             reason="STUDENT_REPLIED",
             now=now,
         )
+    if ticket.state == "AWAITING_STUDENT":
+        _set_state(
+            ticket,
+            "AWAITING_ADMIN",
+            "STATE_CHANGED",
+            actor=owner,
+            reason="STUDENT_REPLIED",
+            now=now,
+        )
     audit(owner, "support_message_posted", resource=ticket.pk, correlation=correlation)
     _persist(ticket)
     return ticket_data(ticket)
@@ -690,10 +699,7 @@ def ai_reply(
         }
     _consume_ai_allowance(owner, now)
     reasons = list(outcome.reasons)
-    # A sensitive topic (financial or security) hands off to a human,
-    # not an AI failure streak.
-    sensitive_topics = [r for r in reasons if r in ("FINANCIAL_TOPIC", "SECURITY_TOPIC")]
-    if outcome.handoff and "LOW_CONFIDENCE" in reasons and not sensitive_topics:
+    if outcome.handoff and "LOW_CONFIDENCE" in reasons:
         streak = _uncertain_streak(owner, now, increment=True)
         ticket.ai_failure_streak = streak
         if streak >= 2:
@@ -767,7 +773,7 @@ def _ai_allowance(owner: Account, policy: SupportCalendar, now: Any) -> str | No
     global_ai_day, _ = GlobalAiDay.objects.get_or_create(day=day)
     global_ai_day = GlobalAiDay.objects.select_for_update().get(pk=global_ai_day.pk)
     cap = credit_policy.global_ai_cap
-    if cap == 0 or global_day.admitted_operations + global_ai_day.operations >= cap:
+    if cap == 0 or credits.logical_usage(day) >= cap:
         return "GLOBAL_BUDGET_EXHAUSTED"
     ai_day, _ = SupportAiDay.objects.get_or_create(owner=owner, day=day)
     ai_day = SupportAiDay.objects.select_for_update().get(pk=ai_day.pk)
@@ -802,15 +808,10 @@ def _uncertain_streak(owner: Account, now: Any, *, increment: bool) -> int:
 
 def _objection_deadline(ticket: Ticket, policy: SupportCalendar) -> Any:
     """The last instant the student may object to the resolution."""
-    effective_policy = ticket.sla_policy or policy
-    if ticket.state == "CLOSED":
-        if ticket.reopen_until is not None:
-            return ticket.reopen_until
-        if ticket.closed_at is not None:
-            return ticket.closed_at + timedelta(days=effective_policy.reopen_days)
-        return None
+    if ticket.state == "CLOSED" and ticket.reopen_until is not None:
+        return ticket.reopen_until
     if ticket.resolved_at is not None:
-        return ticket.resolved_at + timedelta(days=effective_policy.closure_days)
+        return ticket.resolved_at + timedelta(days=(ticket.sla_policy or policy).closure_days)
     return None
 
 
@@ -832,7 +833,6 @@ def student_transition(
     policy = policy_at(now)
     if to_state == "AWAITING_ADMIN":
         if ticket.state in ("RESOLVED", "CLOSED"):
-            previous_state = ticket.state
             deadline = _objection_deadline(ticket, policy)
             if deadline is None or now > deadline:
                 raise IdentityError(
@@ -845,32 +845,18 @@ def student_transition(
             ticket.sla_breached_at = None
             ticket.closed_at = None
             ticket.resolved_at = None
-            ticket.reopen_until = None
             ticket.rating_window_until = None
             ticket.ai_failure_streak = 0
             _start_clock(ticket, policy, now)
-            transition_reason = (
-                reason[:64]
-                if reason
-                else ("STUDENT_OBJECTED" if previous_state == "RESOLVED" else "STUDENT_REOPENED")
-            )
             _set_state(
                 ticket,
                 "AWAITING_ADMIN",
                 "STATE_CHANGED",
                 actor=owner,
-                reason=transition_reason,
+                reason="STUDENT_REOPENED",
                 now=now,
             )
-            _event(
-                ticket,
-                "REOPENED",
-                from_state=previous_state,
-                to_state="AWAITING_ADMIN",
-                actor=owner,
-                reason=transition_reason,
-                now=now,
-            )
+            _event(ticket, "REOPENED", to_state="AWAITING_ADMIN", actor=owner, now=now)
         else:
             _start_clock(ticket, policy, now)
             _set_state(
@@ -887,13 +873,11 @@ def student_transition(
             raise IdentityError("TICKET_CLOSED", 409, "This ticket is already closed")
         if ticket.state == "RESOLVED":
             # Confirming an administrator resolution does not shorten the quiet period.
-            if ticket.rating_window_until is None:
-                ticket.rating_window_until = now + timedelta(days=policy.rating_edit_days)
             ticket.ai_failure_streak = 0
-            _set_state(
+            _event(
                 ticket,
-                "RESOLVED",
-                "STATE_CHANGED",
+                "MESSAGE_ADDED",
+                to_state=ticket.state,
                 actor=owner,
                 reason="STUDENT_CONFIRMED",
                 now=now,
@@ -902,7 +886,8 @@ def student_transition(
             # A resolution stays RESOLVED until the configured quiet period expires
             # without an objection; only the bounded worker closes it.
             ticket.resolved_at = now
-            ticket.rating_window_until = now + timedelta(days=policy.rating_edit_days)
+            ticket.sla_policy = ticket.sla_policy or policy
+            ticket.rating_window_until = now + timedelta(days=ticket.sla_policy.rating_edit_days)
             ticket.ai_failure_streak = 0
             _set_state(
                 ticket,
@@ -938,7 +923,7 @@ def rating_state(ticket: Ticket) -> dict[str, Any]:
     )
     editable = bool(existing and now <= existing.editable_until)
     return {
-        "available": bool(window_open and existing is None),
+        "available": window_open,
         "editable": editable,
         "rating": existing,
     }
@@ -974,13 +959,12 @@ def rate_ticket(
             raise IdentityError("RATING_UNAVAILABLE", 409, "This ticket cannot be rated")
         if ticket.rating_window_until is None or now > ticket.rating_window_until:
             raise IdentityError("RATING_WINDOW_CLOSED", 409, "The rating window has closed")
-        policy = policy_at(now)
         rating = TicketRating.objects.create(
             ticket=ticket,
             value=value,
             created_at=now,
             updated_at=now,
-            editable_until=now + timedelta(days=policy.rating_edit_days),
+            editable_until=ticket.rating_window_until,
         )
     ticket.row_version += 1
     ticket.updated_at = now
@@ -1145,11 +1129,6 @@ def queue(
 
 def queue_data(ticket: Ticket, actor: Account) -> dict[str, Any]:
     """Queue metadata only: no student identity, subject or message content."""
-    breached = ticket.sla_breached_at is not None or (
-        ticket.first_human_response_at is not None
-        and ticket.sla_due_at is not None
-        and ticket.first_human_response_at > ticket.sla_due_at
-    )
     return {
         "id": str(ticket.pk),
         "state": ticket.state,
@@ -1172,7 +1151,7 @@ def queue_data(ticket: Ticket, actor: Account) -> dict[str, Any]:
             else None
         ),
         "warning": ticket.sla_warning_at is not None,
-        "breached": breached,
+        "breached": ticket.sla_breached_at is not None,
         "row_version": ticket.row_version,
     }
 
@@ -1230,8 +1209,6 @@ def admin_post_message(
     body: str,
     request_human: bool,
     correlation: Any,
-    *,
-    substantive: bool | None = None,
 ) -> dict[str, Any]:
     require_admin(actor, proof, SUPPORT_SCOPE)
     _assigned_ticket(actor, ticket_id)
@@ -1245,21 +1222,16 @@ def admin_post_message(
         now = timezone.now()
         policy = policy_at(now)
         # An acknowledgement is not the substantive human reply that satisfies the
-        # measured obligation. The classification is explicit or server-side rule.
-        if substantive is None:
-            is_substantive = not is_acknowledgement(text)
-        else:
-            is_substantive = bool(substantive)
-        _message(ticket, "ADMIN", text, actor=actor, substantive=is_substantive, now=now)
+        # measured obligation. The classification is server-side.
+        substantive = not is_acknowledgement(text)
+        _message(ticket, "ADMIN", text, actor=actor, substantive=substantive, now=now)
         ticket.row_version += 1
         ticket.updated_at = now
-        was_first = ticket.first_human_response_at is None
         _start_clock(ticket, policy, now)
-        if is_substantive:
-            _finish_clock(ticket, now)
+        if substantive and _finish_clock(ticket, now):
             _event(
                 ticket,
-                "FIRST_HUMAN_RESPONSE" if was_first else "MESSAGE_ADDED",
+                "FIRST_HUMAN_RESPONSE",
                 to_state=ticket.state,
                 actor=actor,
                 reason="SUBSTANTIVE_REPLY",
@@ -1271,10 +1243,9 @@ def admin_post_message(
                 "MESSAGE_ADDED",
                 to_state=ticket.state,
                 actor=actor,
-                reason="AGENT_ACKNOWLEDGED",
+                reason="AGENT_REPLIED" if substantive else "AGENT_ACKNOWLEDGED",
                 now=now,
             )
-
         audit(actor, "support_message_posted", resource=ticket.pk, correlation=correlation)
         _persist(ticket)
         return ticket_data(ticket)
@@ -1296,26 +1267,19 @@ def admin_transition(
         if ticket.row_version != expected:
             raise IdentityError("STALE_REVISION", 412, "Reload the current ticket")
         now = timezone.now()
-        policy = ticket.sla_policy or policy_at(now)
+        policy = policy_at(now)
         allowed = {
-            "AWAITING_STUDENT": ("AWAITING_ADMIN", "RESOLVED"),
+            "AWAITING_STUDENT": ("AWAITING_ADMIN",),
             "AWAITING_ADMIN": ("AWAITING_STUDENT", "RESOLVED"),
             "AI_HANDLING": ("AWAITING_ADMIN",),
             "NEW": ("AWAITING_ADMIN",),
-            "RESOLVED": ("CLOSED",),
         }
         if to_state not in allowed.get(ticket.state, ()):
             raise IdentityError("INVALID_TRANSITION", 409, "That transition is not available")
         if to_state == "RESOLVED":
             ticket.resolved_at = now
-            ticket.rating_window_until = now + timedelta(days=policy.rating_edit_days)
-        if to_state == "CLOSED":
-            if ticket.resolved_at is not None and now < ticket.resolved_at + timedelta(
-                days=policy.closure_days
-            ):
-                raise IdentityError("QUIET_PERIOD_ACTIVE", 409, "Quiet period is active")
-            ticket.closed_at = now
-            ticket.reopen_until = now + timedelta(days=policy.reopen_days)
+            ticket.sla_policy = ticket.sla_policy or policy
+            ticket.rating_window_until = now + timedelta(days=ticket.sla_policy.rating_edit_days)
         _set_state(ticket, to_state, "STATE_CHANGED", actor=actor, reason=reason[:64], now=now)
         ticket.row_version += 1
         ticket.updated_at = now
@@ -1352,36 +1316,10 @@ def classify_ticket(
         if not name or len(name) > MAX_CATEGORY:
             raise IdentityError("INVALID_CLASSIFICATION", 400, "A category is required")
         now = timezone.now()
-        previous_priority = ticket.priority
-        has_prior_classification = ticket.events.filter(kind="CLASSIFIED").exists()
-        cycle_measured = ticket.first_human_response_at is not None
-
         ticket.category = name
         ticket.priority = priority
         ticket.row_version += 1
         ticket.updated_at = now
-
-        # An initial classification on first contact binds the authoritative priority
-        # to the first-response target, while still measuring from the original request.
-        # A ticket that already had an explicit priority before assignment, or has
-        # already been classified, or has already been measured, is not retroactively
-        # rewritten.
-        if not cycle_measured and not has_prior_classification and previous_priority == "NORMAL":
-            policy = ticket.sla_policy or policy_at(now)
-            ticket.sla_policy = policy
-            target = int(policy.targets.get(priority, policy.targets.get("NORMAL", 1440)))
-            ticket.sla_target_minutes = target
-            if ticket.human_requested_at is not None:
-                calendar = _calendar(policy)
-                ticket.sla_due_at = workcal.add_business_seconds(
-                    calendar, ticket.human_requested_at, target * 60
-                )
-                cycle = _cycle(ticket)
-                if cycle is not None and cycle.state == "OPEN":
-                    cycle.target_minutes = target
-                    cycle.due_at = ticket.sla_due_at
-                    cycle.save(update_fields=["target_minutes", "due_at"])
-
         _event(
             ticket,
             "CLASSIFIED",
@@ -1503,47 +1441,29 @@ def metrics(actor: Account, proof: IdentitySession, correlation: Any) -> dict[st
     for state in rows.values_list("state", flat=True):
         by_state[state] = by_state.get(state, 0) + 1
     rated = list(TicketRating.objects.values_list("value", flat=True))
-    cycles = list(SlaCycle.objects.select_related("ticket", "ticket__sla_policy").all())
+    cycles = list(SlaCycle.objects.select_related("calendar_policy").all())
     elapsed: list[int] = []
     breaches = 0
-    warnings = 0
+    unknown = 0
     for cycle in cycles:
-        is_current = bool(cycle.ticket and cycle.cycle_no == cycle.ticket.sla_cycle_no)
-        cycle_breached = (
-            cycle.breached_at is not None
-            or (
-                cycle.responded_at is not None
-                and cycle.due_at is not None
-                and cycle.responded_at > cycle.due_at
-            )
-            or (is_current and cycle.ticket.sla_breached_at is not None)
-        )
-        if cycle_breached:
+        if cycle.breached_at is not None:
             breaches += 1
-        cycle_warned = cycle.warning_at is not None or (
-            is_current and cycle.ticket.sla_warning_at is not None
-        )
-        if cycle_warned:
-            warnings += 1
-        if cycle.responded_at is not None and cycle.ticket:
-            policy = cycle.ticket.sla_policy or policy_at(cycle.started_at)
-            try:
-                calendar = _calendar(policy)
-            except IdentityError:
-                continue
-            elapsed.append(workcal.business_minutes(calendar, cycle.started_at, cycle.responded_at))
+        if cycle.responded_at is not None:
+            measured = cycle_elapsed(cycle)
+            if measured is None:
+                unknown += 1
+            else:
+                elapsed.append(measured)
     audit(actor, "support_metrics_read", correlation=correlation)
     return {
         "tickets": {
             "total": rows.count(),
             "by_state": by_state,
-            "first_human_responses": max(
-                sum(1 for cycle in cycles if cycle.responded_at is not None),
-                rows.filter(first_human_response_at__isnull=False).count(),
-            ),
-            "measured_cycles": max(len(cycles), rows.filter(sla_cycle_no__gt=0).count()),
-            "sla_breaches": max(breaches, rows.filter(sla_breached_at__isnull=False).count()),
-            "sla_warnings": max(warnings, rows.filter(sla_warning_at__isnull=False).count()),
+            "first_human_responses": sum(1 for cycle in cycles if cycle.responded_at is not None),
+            "measured_cycles": len(cycles),
+            "completed_cycles_unknown_duration": unknown,
+            "sla_breaches": breaches,
+            "sla_warnings": sum(1 for cycle in cycles if cycle.warning_at is not None),
             "resolved": rows.filter(resolved_at__isnull=False).count(),
             "ratings": len(rated),
             "average_rating": round(sum(rated) / len(rated), 2) if rated else None,
@@ -1554,17 +1474,18 @@ def metrics(actor: Account, proof: IdentitySession, correlation: Any) -> dict[st
     }
 
 
-def _sweep_candidates(limit: int = 200, now: Any = None) -> tuple[list[Any], list[Any], list[Any]]:
-    now = now or timezone.now()
-    measuring = Ticket.objects.filter(
-        sla_due_at__isnull=False,
-        first_human_response_at__isnull=True,
+def _sweep_candidates(now: Any, limit: int) -> tuple[list[Any], list[Any], list[Any]]:
+    measuring = SlaCycle.objects.filter(responded_at__isnull=True)
+    warnings = list(
+        measuring.filter(warning_at__isnull=True, warning_due_at__lte=now).order_by(
+            "warning_due_at", "pk"
+        )[:limit]
     )
-    warnings = list(measuring.filter(sla_warning_at__isnull=True).order_by("sla_due_at")[:limit])
-    breaches = list(measuring.filter(sla_breached_at__isnull=True).order_by("sla_due_at")[:limit])
+    breaches = list(
+        measuring.filter(breached_at__isnull=True, due_at__lt=now).order_by("due_at", "pk")[:limit]
+    )
     # Only tickets whose own quiet period has elapsed are due, so a long closure
     # policy on an old ticket cannot starve a newer ticket that is due.
-    active_policy = policy_at(now)
     closure = SupportCalendar.objects.filter(pk=OuterRef("sla_policy_id")).values("closure_days")[
         :1
     ]
@@ -1573,71 +1494,44 @@ def _sweep_candidates(limit: int = 200, now: Any = None) -> tuple[list[Any], lis
         .annotate(
             closure_days=Coalesce(
                 Subquery(closure, output_field=IntegerField()),
-                Value(active_policy.closure_days),
+                Value(policy_at(now).closure_days),
             )
         )
         .filter(resolved_at__lte=now - F("closure_days") * timedelta(days=1))
-        .order_by("resolved_at")[:limit]
+        .order_by("resolved_at", "pk")[:limit]
     )
     return warnings, breaches, closing
 
 
 @transaction.atomic
-def _mark_warning(ticket_id: Any, now: Any) -> bool:
-    ticket = Ticket.objects.select_for_update(of=("self",)).filter(pk=ticket_id).first()
-    if ticket is None or ticket.sla_warning_at is not None or ticket.first_human_response_at:
+def _mark_sla(cycle_id: Any, now: Any, *, warning: bool) -> bool:
+    ticket_id = SlaCycle.objects.filter(pk=cycle_id).values_list("ticket_id", flat=True).first()
+    if ticket_id is None:
         return False
-    if (
-        ticket.sla_policy is None
-        or ticket.human_requested_at is None
-        or ticket.sla_target_minutes is None
-    ):
+    # Every writer locks the aggregate before its cycle, including human replies.
+    ticket = Ticket.objects.select_for_update().get(pk=ticket_id)
+    cycle = SlaCycle.objects.select_for_update().get(pk=cycle_id)
+    marker = "warning_at" if warning else "breached_at"
+    due = cycle.warning_due_at if warning else cycle.due_at
+    if cycle.responded_at is not None or getattr(cycle, marker) is not None or due is None:
         return False
-    calendar = _calendar(ticket.sla_policy)
-    elapsed = workcal.business_minutes(calendar, ticket.human_requested_at, now)
-    threshold = ticket.sla_target_minutes * ticket.sla_policy.warning_percent // 100
-    if elapsed < threshold:
+    if (warning and now < due) or (not warning and now <= due):
         return False
-    cycle = _cycle(ticket, lock=True)
-    ticket.sla_warning_at = now
+    setattr(cycle, marker, now)
+    cycle.save(update_fields=[marker])
+    if cycle.cycle_no == ticket.sla_cycle_no:
+        setattr(ticket, f"sla_{marker}", now)
     ticket.updated_at = now
+    kind = "SLA_WARNING" if warning else "SLA_BREACH"
     _event(
         ticket,
-        "SLA_WARNING",
+        kind,
         to_state=ticket.state,
-        reason=f"ELAPSED_{elapsed}_MINUTES",
+        reason=f"CYCLE_{cycle.cycle_no}",
         now=now,
     )
-    if cycle is not None and cycle.warning_at is None:
-        cycle.warning_at = now
-        cycle.save(update_fields=["warning_at"])
     _persist(ticket)
-    audit(None, "support_sla_warning", resource=ticket.pk, reason="APPROACHING_TARGET")
-    return True
-
-
-@transaction.atomic
-def _mark_breach(ticket_id: Any, now: Any) -> bool:
-    ticket = Ticket.objects.select_for_update(of=("self",)).filter(pk=ticket_id).first()
-    if ticket is None or ticket.sla_breached_at is not None or ticket.first_human_response_at:
-        return False
-    if ticket.sla_due_at is None or now <= ticket.sla_due_at:
-        return False
-    cycle = _cycle(ticket, lock=True)
-    ticket.sla_breached_at = now
-    ticket.updated_at = now
-    _event(
-        ticket,
-        "SLA_BREACH",
-        to_state=ticket.state,
-        reason="FIRST_HUMAN_RESPONSE_OVERDUE",
-        now=now,
-    )
-    if cycle is not None and cycle.breached_at is None:
-        cycle.breached_at = now
-        cycle.save(update_fields=["breached_at"])
-    _persist(ticket)
-    audit(None, "support_sla_breach", resource=ticket.pk, reason="OVERDUE")
+    audit(None, "support_sla_warning" if warning else "support_sla_breach", resource=ticket.pk)
     return True
 
 
@@ -1660,16 +1554,15 @@ def _auto_close(ticket_id: Any, now: Any) -> bool:
 
 def sweep(limit: int = 200) -> dict[str, int]:
     """Bounded idempotent sweep. A crash never double-applies or skips a ticket."""
-    if limit < 1:
-        raise ValueError("Sweep limit must be positive")
     now = timezone.now()
-    warnings, breaches, closing = _sweep_candidates(limit=limit, now=now)
+    limit = max(0, min(limit, 200))
+    warnings, breaches, closing = _sweep_candidates(now, limit)
     counted = {"warnings": 0, "breaches": 0, "closed": 0}
-    for ticket in warnings[:limit]:
-        counted["warnings"] += int(_mark_warning(ticket.pk, now))
-    for ticket in breaches[:limit]:
-        counted["breaches"] += int(_mark_breach(ticket.pk, now))
-    for ticket in closing[:limit]:
+    for cycle in warnings:
+        counted["warnings"] += int(_mark_sla(cycle.pk, now, warning=True))
+    for cycle in breaches:
+        counted["breaches"] += int(_mark_sla(cycle.pk, now, warning=False))
+    for ticket in closing:
         counted["closed"] += int(_auto_close(ticket.pk, now))
     return counted
 
@@ -1708,12 +1601,19 @@ def rating_data(rating: TicketRating) -> dict[str, Any]:
     }
 
 
-def cycle_data(cycle: SlaCycle) -> dict[str, Any]:
-    breached = cycle.breached_at is not None or (
-        cycle.responded_at is not None
-        and cycle.due_at is not None
-        and cycle.responded_at > cycle.due_at
+def cycle_elapsed(cycle: SlaCycle) -> int | None:
+    if cycle.calendar_policy_id is None:
+        return None
+    try:
+        calendar = _calendar(cycle.calendar_policy)
+    except IdentityError:
+        return None
+    return workcal.business_minutes(
+        calendar, cycle.started_at, cycle.responded_at or timezone.now()
     )
+
+
+def cycle_data(cycle: SlaCycle) -> dict[str, Any]:
     return {
         "cycle_no": cycle.cycle_no,
         "started_at": cycle.started_at.isoformat().replace("+00:00", "Z"),
@@ -1722,8 +1622,13 @@ def cycle_data(cycle: SlaCycle) -> dict[str, Any]:
         ),
         "target_business_minutes": cycle.target_minutes,
         "computed_due_at": cycle.due_at.isoformat().replace("+00:00", "Z"),
+        "calendar_policy_id": str(cycle.calendar_policy_id) if cycle.calendar_policy_id else None,
+        "warning_due_at": cycle.warning_due_at.isoformat().replace("+00:00", "Z")
+        if cycle.warning_due_at
+        else None,
+        "elapsed_business_minutes": cycle_elapsed(cycle),
         "warning": cycle.warning_at is not None,
-        "breached": breached,
+        "breached": cycle.breached_at is not None,
         "state": cycle.state,
     }
 
@@ -1738,11 +1643,6 @@ def sla_data(ticket: Ticket) -> dict[str, Any]:
         if calendar is not None:
             end = ticket.first_human_response_at or timezone.now()
             elapsed = workcal.business_minutes(calendar, ticket.human_requested_at, end)
-    breached = ticket.sla_breached_at is not None or (
-        ticket.first_human_response_at is not None
-        and ticket.sla_due_at is not None
-        and ticket.first_human_response_at > ticket.sla_due_at
-    )
     return {
         "cycle_no": ticket.sla_cycle_no,
         "human_requested_at": (
@@ -1762,14 +1662,19 @@ def sla_data(ticket: Ticket) -> dict[str, Any]:
         ),
         "elapsed_business_minutes": elapsed,
         "warning": ticket.sla_warning_at is not None,
-        "breached": breached,
+        "breached": ticket.sla_breached_at is not None,
         "met": ticket.first_human_response_at is not None,
-        "cycles": [cycle_data(cycle) for cycle in ticket.sla_cycles.order_by("cycle_no")],
+        "cycles": [
+            cycle_data(cycle)
+            for cycle in ticket.sla_cycles.select_related("calendar_policy").order_by("cycle_no")
+        ],
     }
 
 
 def ticket_data(ticket: Ticket) -> dict[str, Any]:
     state = rating_state(ticket)
+    now = timezone.now()
+    objection_until = _objection_deadline(ticket, ticket.sla_policy or policy_at(now))
     return {
         "id": str(ticket.pk),
         "state": ticket.state,
@@ -1793,6 +1698,15 @@ def ticket_data(ticket: Ticket) -> dict[str, Any]:
         else None,
         "reopen_until": (
             ticket.reopen_until.isoformat().replace("+00:00", "Z") if ticket.reopen_until else None
+        ),
+        "objection_available": bool(
+            ticket.state == "RESOLVED" and objection_until and now <= objection_until
+        ),
+        "objection_until": objection_until.isoformat().replace("+00:00", "Z")
+        if ticket.state == "RESOLVED" and objection_until
+        else None,
+        "reopen_available": bool(
+            ticket.state == "CLOSED" and ticket.reopen_until and now <= ticket.reopen_until
         ),
         "rating_window_until": (
             ticket.rating_window_until.isoformat().replace("+00:00", "Z")

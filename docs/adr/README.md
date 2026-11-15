@@ -78,3 +78,16 @@ business-hours first-response measurement on an administrator working calendar,
 assigned-agent-only ticket attachment access, deterministic local triage with
 mandatory human handoff and a bounded free AI allowance that never moves credits.
 Provider-backed triage, staffing evidence and release approval remain separate.
+
+## Reviewed remediation decision
+
+[0018 — identity, collection, budget and support repairs](0018-review-remediation.md)
+records the trusted ingress, document intent boundary, shared logical usage and
+immutable SLA-cycle calendar/evidence decisions for the approved follow-up scope.
+
+## Phase14 Chrome extension decision
+
+[0019 — Chrome MV3 review-only assisted autofill architecture](0019-chrome-extension-mv3-review-before-fill.md)
+records the desktop companion architecture in `apps/extension`, PKCE S256 web pairing,
+in-memory session tokens, server-governed permitted portal registry, review-before-fill UI,
+secondary sensitive confirmation, manual copy tray, sanitized diagnostics, and synthetic fixture testing.
