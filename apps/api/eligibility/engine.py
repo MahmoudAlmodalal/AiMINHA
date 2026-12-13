@@ -8,8 +8,9 @@ failure and never increases coverage.
 
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
+from unicodedata import normalize
 
-ENGINE_VERSION = "deterministic-v1"
+ENGINE_VERSION = "deterministic-v1.1"
 WEIGHT_VERSION = "initial-30-25-20-15-10-v1"
 MINIMUM_COVERAGE_BPS = 7000
 WEIGHTS = {
@@ -45,6 +46,11 @@ def normalize_gpa(value: Any, scale: str) -> Decimal | None:
     if not number.is_finite() or number < 0 or number > maximum:
         return None
     return number / maximum
+
+
+def _comparison_text(value: str) -> str:
+    """Make canonically equivalent spellings equal without removing accents or aliasing."""
+    return normalize("NFC", normalize("NFC", value).casefold())
 
 
 def _display(value: Any) -> str | None:
@@ -102,7 +108,7 @@ def _language(actual: Any, expected: Any) -> tuple[str, str]:
         item
         for item in actual
         if isinstance(item, dict)
-        and str(item.get("language", "")).casefold() == required_language.casefold()
+        and _comparison_text(str(item.get("language", ""))) == _comparison_text(required_language)
     ]
     if not matches:
         return "FAIL", "LANGUAGE_NOT_DECLARED"
@@ -137,11 +143,11 @@ def _apply(profile: dict[str, Any], rule: dict[str, Any]) -> tuple[str, str]:
     expected = rule.get("values")
     if not isinstance(expected, list) or not expected:
         return "UNKNOWN", "REQUIREMENT_UNKNOWN"
-    values = {item.casefold() for item in expected if isinstance(item, str)}
+    values = {_comparison_text(item) for item in expected if isinstance(item, str)}
     if operator == "ONE_OF" and isinstance(actual, str):
-        return ("PASS", "MATCH") if actual.casefold() in values else ("FAIL", "NO_MATCH")
+        return ("PASS", "MATCH") if _comparison_text(actual) in values else ("FAIL", "NO_MATCH")
     if operator == "INTERSECTS" and isinstance(actual, list) and field != "languages":
-        matches = any(isinstance(item, str) and item.casefold() in values for item in actual)
+        matches = any(isinstance(item, str) and _comparison_text(item) in values for item in actual)
         return ("PASS", "MATCH") if matches else ("FAIL", "NO_MATCH")
     return "UNKNOWN", "UNSUPPORTED_RULE"
 

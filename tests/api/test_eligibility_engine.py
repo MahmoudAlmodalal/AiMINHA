@@ -379,3 +379,12 @@ def test_complete_basis_with_only_unknown_optional_rules_cannot_claim_eligibilit
     output = check({}, rule(mandatory=False))
     assert output["status"] == "INSUFFICIENT_INFORMATION"
     assert output["coverage_bps"] == 0 and output["fit_score_bps"] is None
+
+
+def test_canonically_equivalent_major_text_matches_without_fuzzy_aliases():
+    criterion = rule(values=["هندسة إلكترونية", "Génie électrique"])
+    for declared in ("هندسة ا\u0655لكترونية", "Ge\u0301nie e\u0301lectrique"):
+        assert check(confirmed(major=declared), criterion)["rules"][0]["result"] == "PASS"
+    assert check(confirmed(major="Genie electrique"), criterion)["rules"][0]["result"] == "FAIL"
+    unconfirmed = check({"major": "Ge\u0301nie e\u0301lectrique"}, criterion)
+    assert unconfirmed["rules"][0]["result"] == "UNKNOWN"
