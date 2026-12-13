@@ -1,6 +1,6 @@
 # MinhaAI
 
-The Phase05 baseline now includes Phase06 identity and privacy flows: local email verification, verified adult sessions, versioned consent, guarded account recovery and private-resource permissions. Arabic RTL and English LTR account pages are available. Catalog data, AI, uploads, payments, ingestion and durable job execution await their named phases. Use synthetic accounts locally; real-user release approvals remain external gates.
+MinhaAI is an Arabic and English scholarship research workspace. It helps students explore reviewed listings, compare declared profile evidence with published eligibility criteria, and organize application preparation. Eligibility results are not admissions decisions, and missing evidence is reported as unknown. This repository is a development workspace; the sections below document the implemented phases and their release gates. Use synthetic accounts and documents for local checks.
 
 ## Local setup
 
